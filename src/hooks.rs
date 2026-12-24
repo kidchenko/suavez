@@ -146,10 +146,18 @@ impl Integration {
     pub fn command(&self) -> Option<String> {
         let exe = std::env::current_exe().ok()?;
         let exe = exe.to_string_lossy().replace('\\', "/");
-        Some(match self.agent {
+        Some(self.command_for(&exe))
+    }
+
+    fn command_for(&self, exe: &str) -> String {
+        match self.agent {
+            // PowerShell needs the call operator for a quoted executable path.
+            // Keep the path literal, even if it contains a dollar sign or quote.
+            #[cfg(windows)]
+            Agent::Codex => format!("& '{}' hook --agent codex", exe.replace('\'', "''")),
             Agent::Claude => format!("\"{exe}\" hook"),
             other => format!("\"{exe}\" hook --agent {}", other.slug()),
-        })
+        }
     }
 
     pub fn is_installed(&self) -> bool {
@@ -177,7 +185,7 @@ impl Integration {
             return Ok(false);
         };
         let mut wanted = settings.clone();
-        with_ours(&mut wanted, Some(&cmd), self.events, self.timeout)?;
+        with_ours(&mut wanted, Some(&cmd), self)?;
         if wanted == settings {
             return Ok(false);
         }
@@ -189,7 +197,7 @@ impl Integration {
             .command()
             .ok_or("could not resolve the executable path")?;
         let mut settings = self.read()?.unwrap_or_else(|| json!({}));
-        with_ours(&mut settings, Some(&cmd), self.events, self.timeout)?;
+        with_ours(&mut settings, Some(&cmd), self)?;
         self.write(&settings)
     }
 
@@ -198,7 +206,7 @@ impl Integration {
             return Ok(());
         };
         let before = settings.clone();
-        with_ours(&mut settings, None, self.events, self.timeout)?;
+        with_ours(&mut settings, None, self)?;
         if settings == before {
             return Ok(());
         }
@@ -274,8 +282,7 @@ fn group_has_ours(group: &Value) -> bool {
 fn with_ours(
     settings: &mut Value,
     cmd: Option<&str>,
-    events: &[(&str, Option<&str>)],
-    timeout: u64,
+    integration: &Integration,
 ) -> Result<(), String> {
     let root = settings
         .as_object_mut()
@@ -306,15 +313,21 @@ fn with_ours(
     }
 
     if let Some(cmd) = cmd {
-        for (event, matcher) in events {
+        let mut handler = json!({
+            "type": "command",
+            "command": cmd,
+            "timeout": integration.timeout,
+        });
+        if integration.agent == Agent::Codex {
+            // Codex also uses the status message as the title in /hooks.
+            handler["statusMessage"] = json!("Sua Vez");
+        }
+        for (event, matcher) in integration.events {
             let mut group = Map::new();
             if let Some(m) = matcher {
                 group.insert("matcher".into(), json!(m));
             }
-            group.insert(
-                "hooks".into(),
-                json!([{ "type": "command", "command": cmd, "timeout": timeout }]),
-            );
+            group.insert("hooks".into(), json!([handler]));
             let groups = hooks.entry(*event).or_insert_with(|| json!([]));
             match groups.as_array_mut() {
                 Some(a) => a.push(Value::Object(group)),
@@ -340,8 +353,7 @@ mod tests {
         get(Agent::Claude).unwrap()
     }
     fn ours(s: &mut Value, cmd: Option<&str>) -> Result<(), String> {
-        let i = claude();
-        with_ours(s, cmd, i.events, i.timeout)
+        with_ours(s, cmd, claude())
     }
 
     #[test]
@@ -358,6 +370,7 @@ mod tests {
         assert_eq!(stop.len(), 2, "the user's own Stop hook survives");
         assert_eq!(stop[0]["hooks"][0]["command"], "say done");
         assert_eq!(stop[1]["hooks"][0]["command"], CMD);
+        assert!(stop[1]["hooks"][0].get("statusMessage").is_none());
         assert_eq!(s["hooks"]["PostToolUse"][0]["matcher"], "*");
         assert_eq!(s["hooks"]["PermissionRequest"][0]["matcher"], "*");
         assert!(s["hooks"]["Stop"][1].get("matcher").is_none());
@@ -403,29 +416,54 @@ mod tests {
     fn each_agent_gets_its_own_events_and_units() {
         let codex = get(Agent::Codex).unwrap();
         let mut s = json!({});
-        with_ours(
-            &mut s,
-            Some("\"/x/suavez\" hook --agent codex"),
-            codex.events,
-            codex.timeout,
-        )
-        .unwrap();
+        with_ours(&mut s, Some("\"/x/suavez\" hook --agent codex"), codex).unwrap();
         assert_eq!(s["hooks"]["Stop"][0]["hooks"][0]["timeout"], 3);
         assert!(s["hooks"]["PostToolUse"][0].get("matcher").is_none());
+        for (event, _) in codex.events {
+            assert_eq!(s["hooks"][event][0]["hooks"][0]["statusMessage"], "Sua Vez");
+        }
 
         let gemini = get(Agent::Gemini).unwrap();
         let mut s = json!({});
-        with_ours(
-            &mut s,
-            Some("\"/x/suavez\" hook --agent gemini"),
-            gemini.events,
-            gemini.timeout,
-        )
-        .unwrap();
+        with_ours(&mut s, Some("\"/x/suavez\" hook --agent gemini"), gemini).unwrap();
         assert_eq!(s["hooks"]["AfterAgent"][0]["hooks"][0]["timeout"], 10_000);
+        assert!(s["hooks"]["AfterAgent"][0]["hooks"][0]
+            .get("statusMessage")
+            .is_none());
         assert!(s["hooks"].get("Stop").is_none());
-        with_ours(&mut s, None, gemini.events, gemini.timeout).unwrap();
+        with_ours(&mut s, None, gemini).unwrap();
         assert_eq!(s, json!({}), "--agent commands are recognised as ours");
+    }
+
+    #[test]
+    fn codex_upgrade_names_existing_hooks_once_and_keeps_other_handlers() {
+        let codex = get(Agent::Codex).unwrap();
+        let cmd = codex.command_for("C:/Program Files/Sua Vez/suavez.exe");
+        let other = json!({"type": "command", "command": "check", "statusMessage": "Check"});
+        let mut s = json!({"hooks": {"PermissionRequest": [{"hooks": [
+            other,
+            {"type": "command", "command": "\"C:/old/suavez.exe\" hook --agent codex", "timeout": 3}
+        ]}]}});
+        with_ours(&mut s, Some(&cmd), codex).unwrap();
+        let groups = s["hooks"]["PermissionRequest"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["hooks"], json!([other]));
+        assert_eq!(groups[1]["hooks"][0]["command"], cmd);
+        assert_eq!(groups[1]["hooks"][0]["statusMessage"], "Sua Vez");
+
+        let upgraded = s.clone();
+        with_ours(&mut s, Some(&cmd), codex).unwrap();
+        assert_eq!(s, upgraded);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn codex_invokes_quoted_paths_in_powershell() {
+        let codex = get(Agent::Codex).unwrap();
+        assert_eq!(
+            codex.command_for("C:/Joe's Apps/$tools/suavez.exe"),
+            "& 'C:/Joe''s Apps/$tools/suavez.exe' hook --agent codex"
+        );
     }
 
     #[test]
