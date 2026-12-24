@@ -284,7 +284,7 @@ fn status() {
         };
         println!(
             "  {:<32} {:<10} {:>8}  {}",
-            names[&s.id],
+            names[&s.key()],
             state,
             util::ago(now.saturating_sub(s.since)),
             s.message

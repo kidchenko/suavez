@@ -157,11 +157,15 @@ impl Config {
             if (startup && self.restore.contains(&agent))
                 || (new && self.auto_connect == Some(true))
             {
-                self.restore.retain(|a| *a != agent);
                 connect.push(agent);
             }
         }
         connect
+    }
+
+    /// Only retire a pending restore once the settings write has succeeded.
+    pub fn restored(&mut self, agent: Agent) {
+        self.restore.retain(|a| *a != agent);
     }
 
     pub fn sanitised(mut self) -> Self {
@@ -228,6 +232,11 @@ mod tests {
         assert!(cfg.discover(&[Claude], false).is_empty());
         assert!(cfg.discover(&[Claude, Codex], false).is_empty());
         assert_eq!(cfg.discover(&[Claude, Codex], true), [Codex]);
+        // An unsuccessful write must survive a save and another launch.
+        let mut cfg = Config::parse(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(cfg.discover(&[Claude, Codex], true), [Codex]);
+        cfg.restored(Codex);
+        assert!(cfg.discover(&[Claude, Codex], true).is_empty());
         assert!(cfg.restore.is_empty());
         assert!(cfg.discover(&[Claude, Codex], false).is_empty());
     }

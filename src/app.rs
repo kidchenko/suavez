@@ -83,6 +83,15 @@ pub struct App {
     /// The config file's mtime as of our last read or write: anything newer is
     /// a hand edit.
     cfg_mtime: Option<SystemTime>,
+    next_poll: Instant,
+}
+
+fn poll_deadline(next: Instant, now: Instant, menu_stale: bool) -> Instant {
+    if menu_stale {
+        next.min(now + MENU_RETRY)
+    } else {
+        next
+    }
 }
 
 impl App {
@@ -115,6 +124,7 @@ impl App {
             menu_sig: String::new(),
             menu_stale: false,
             cfg_mtime: Config::modified(),
+            next_poll: Instant::now() + TICK,
         };
         if running_from_temporary_place() {
             lwarn!("running from a disk image or translocated; not touching any hooks");
@@ -184,20 +194,21 @@ impl App {
         }
         let before = self.cfg.offered.len();
         let connect = self.cfg.discover(&self.detected, startup);
+        self.connect_agents(&connect);
         if self.cfg.offered.len() != before || !connect.is_empty() {
             self.save();
         }
-        self.connect_agents(&connect);
     }
 
     fn connect_agents(&mut self, agents: &[Agent]) {
         for &agent in agents {
             let Some(i) = hooks::get(agent) else { continue };
-            if i.is_installed() {
+            if i.is_installed() && !self.cfg.restore.contains(&agent) {
                 continue;
             }
             match i.install() {
                 Ok(()) => {
+                    self.cfg.restored(agent);
                     linfo!("connected to {}", i.agent.slug());
                     notify::show(
                         &format!("Sua Vez is connected to {}", i.label()),
@@ -305,7 +316,7 @@ impl App {
     /// Take you to a session: mark it seen, bring its terminal forward, and
     /// in WezTerm switch to its own tab. From a menu row or a notification.
     fn open(&mut self, sid: &str) {
-        let Some(s) = self.sessions.iter().find(|s| s.id == sid) else {
+        let Some(s) = self.sessions.iter().find(|s| s.key() == sid) else {
             return;
         };
         self.tracker.mark_seen(s);
@@ -325,8 +336,13 @@ impl App {
     }
 
     pub fn tick(&mut self) {
-        self.reload_if_edited();
-        self.connect_new_agents(false);
+        if Instant::now() >= self.next_poll {
+            self.next_poll = Instant::now() + TICK;
+            self.reload_if_edited();
+            self.connect_new_agents(false);
+            // The CLI and external settings editors can change hooks independently.
+            self.refresh_connections();
+        }
         let dark = theme::taskbar_is_dark();
         if dark != self.dark_taskbar {
             self.dark_taskbar = dark;
@@ -341,7 +357,8 @@ impl App {
     /// first.
     pub fn next_wake(&self) -> Instant {
         // Soon after the menu closes, so it never opens with old news.
-        let tick = Instant::now() + if self.menu_stale { MENU_RETRY } else { TICK };
+        // Incoming hook events must not keep postponing the periodic poll.
+        let tick = poll_deadline(self.next_poll, Instant::now(), self.menu_stale);
         match self.tracker.next_due(&self.sessions, &self.rules()) {
             Some(due) => {
                 let wait = due.saturating_sub(now_unix());
@@ -364,17 +381,11 @@ impl App {
 
     fn scan(&mut self) {
         let now = now_unix();
-        let before: Vec<(String, State)> = self
-            .sessions
-            .iter()
-            .map(|s| (s.id.clone(), s.state))
-            .collect();
+        let before: Vec<(String, State)> =
+            self.sessions.iter().map(|s| (s.key(), s.state)).collect();
         self.sessions = session::load_all(now, self.cfg.stale_hours * 3600);
-        let after: Vec<(String, State)> = self
-            .sessions
-            .iter()
-            .map(|s| (s.id.clone(), s.state))
-            .collect();
+        let after: Vec<(String, State)> =
+            self.sessions.iter().map(|s| (s.key(), s.state)).collect();
         if before != after {
             linfo!("sessions: {after:?}");
         }
@@ -419,7 +430,8 @@ impl App {
 
     fn toggle_connection(&mut self, agent: Agent) {
         let Some(i) = hooks::get(agent) else { return };
-        let was = i.is_installed();
+        // Honor the displayed checkbox even if the CLI just changed the file.
+        let was = self.connected.contains(&agent);
         if !was && running_from_temporary_place() {
             notify::show(
                 "Move Sua Vez to Applications first",
@@ -432,7 +444,7 @@ impl App {
         self.refresh_connections();
         match result {
             Ok(()) => {
-                self.cfg.restore.retain(|a| *a != agent);
+                self.cfg.restored(agent);
                 if !self.cfg.offered.contains(&agent) {
                     self.cfg.offered.push(agent);
                 }
@@ -475,7 +487,7 @@ impl App {
             .sessions
             .iter()
             .filter(|s| matches!(s.state, State::NeedsYou | State::Done))
-            .map(|s| names[&s.id].as_str())
+            .map(|s| names[&s.key()].as_str())
             .collect();
         if waiting.is_empty() {
             notify::show("Sua Vez", &self.header(), None);
@@ -572,7 +584,7 @@ impl App {
         self.sessions
             .iter()
             .map(|s| {
-                let name = menu_text(&names[&s.id]);
+                let name = menu_text(&names[&s.key()]);
                 let elapsed = now.saturating_sub(s.since);
                 let when = ago(elapsed);
                 let seen = self.tracker.is_seen(s);
@@ -588,7 +600,7 @@ impl App {
                     State::NeedsYou => (
                         format!(
                             "{} \u{00b7} {when}",
-                            menu_text(&blocked_line(&names[&s.id], &s.message))
+                            menu_text(&blocked_line(&names[&s.key()], &s.message))
                         ),
                         !seen,
                     ),
@@ -606,7 +618,7 @@ impl App {
                 // Any row whose terminal is known can bring it forward.
                 let clickable = clickable || s.terminal.is_some();
                 (
-                    format!("{ID_SESSION}{}", s.id),
+                    format!("{ID_SESSION}{}", s.key()),
                     label,
                     clickable,
                     glyph,
@@ -896,6 +908,17 @@ fn forward_menu_events(proxy: &EventLoopProxy<UserEvent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_hook_events_do_not_postpone_the_settings_poll() {
+        let now = Instant::now();
+        let deadline = now + TICK;
+        for seconds in 0..15 {
+            let wake = now + Duration::from_secs(seconds);
+            assert_eq!(poll_deadline(deadline, wake, false), deadline);
+            assert!(poll_deadline(deadline, wake, true) <= deadline);
+        }
+    }
 
     #[test]
     fn permission_messages_read_naturally() {

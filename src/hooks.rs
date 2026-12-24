@@ -164,13 +164,7 @@ impl Integration {
         let Some(settings) = self.read().ok().flatten() else {
             return false;
         };
-        let event = self.events.last().map(|(e, _)| *e).unwrap_or("");
-        settings
-            .get("hooks")
-            .and_then(|h| h.get(event))
-            .and_then(Value::as_array)
-            .map(|groups| groups.iter().any(group_has_ours))
-            .unwrap_or(false)
+        has_ours(&settings)
     }
 
     /// If connected, but through a different copy of the binary (an upgrade to
@@ -256,16 +250,71 @@ pub fn installed() -> Vec<&'static Integration> {
     INTEGRATIONS.iter().filter(|i| i.is_installed()).collect()
 }
 
-/// Ours, wherever the binary lived when it was installed: a moved or upgraded
-/// copy still recognises the old entry and replaces it.
+/// Match only the executable and arguments we write. A project or parent
+/// directory named "suavez" does not make a different program our hook.
 fn is_ours(hook: &Value) -> bool {
-    hook.get("command")
-        .and_then(Value::as_str)
-        .map(|c| {
-            let c = c.to_ascii_lowercase();
-            c.contains("suavez") && (c.trim_end().ends_with(" hook") || c.contains(" hook --agent"))
+    if hook["type"] != "command" {
+        return false;
+    }
+    let Some(command) = hook["command"].as_str() else {
+        return false;
+    };
+    let Some(exe) = [" hook", " hook --agent codex", " hook --agent gemini"]
+        .iter()
+        .find_map(|suffix| command.trim().strip_suffix(suffix))
+    else {
+        return false;
+    };
+    let exe = exe.strip_prefix("& ").unwrap_or(exe);
+    let path = if let Some(inner) = exe.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        if inner.contains('"') {
+            return false;
+        }
+        inner.to_owned()
+    } else if let Some(inner) = exe.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        if inner.replace("''", "").contains('\'') {
+            return false;
+        }
+        inner.replace("''", "'")
+    } else {
+        if exe != "suavez" && exe != "suavez.exe" {
+            return false;
+        }
+        exe.to_owned()
+    };
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name == "suavez.exe" || name == "suavez" {
+        return true;
+    }
+    // The portable Windows release carries its version in the filename.
+    if let Some(version) = name
+        .strip_prefix("suavez-")
+        .and_then(|s| s.strip_suffix("-x64.exe"))
+    {
+        if version.split('.').count() == 3 && version.split('.').all(|s| s.parse::<u32>().is_ok()) {
+            return true;
+        }
+    }
+    // A user may have renamed this copy.
+    std::env::current_exe().is_ok_and(|p| p.to_string_lossy().replace('\\', "/") == path)
+}
+
+/// Even a single surviving event is enough to repair a partial installation.
+fn has_ours(settings: &Value) -> bool {
+    settings
+        .get("hooks")
+        .and_then(Value::as_object)
+        .is_some_and(|events| {
+            events
+                .values()
+                .filter_map(Value::as_array)
+                .flatten()
+                .any(group_has_ours)
         })
-        .unwrap_or(false)
 }
 
 fn group_has_ours(group: &Value) -> bool {
@@ -287,6 +336,10 @@ fn with_ours(
     let root = settings
         .as_object_mut()
         .ok_or("the settings file is not a JSON object")?;
+    let had_hooks = root.contains_key("hooks");
+    if !had_hooks && cmd.is_none() {
+        return Ok(());
+    }
     let hooks = root
         .entry("hooks")
         .or_insert_with(|| Value::Object(Map::new()));
@@ -296,21 +349,24 @@ fn with_ours(
 
     // Every event, not just today's list: an event a newer version stopped
     // using still gets cleaned out.
-    for groups in hooks.values_mut() {
-        if let Value::Array(groups) = groups {
-            for group in groups.iter_mut() {
-                if let Some(Value::Array(hs)) = group.get_mut("hooks") {
-                    hs.retain(|h| !is_ours(h));
-                }
+    let was_empty = hooks.is_empty();
+    hooks.retain(|_, groups| {
+        let Some(groups) = groups.as_array_mut() else {
+            return true;
+        };
+        let empty = groups.is_empty();
+        groups.retain_mut(|group| {
+            let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            if handlers.is_empty() {
+                return true;
             }
-            groups.retain(|g| {
-                g.get("hooks")
-                    .and_then(Value::as_array)
-                    .map(|hs| !hs.is_empty())
-                    .unwrap_or(true)
-            });
-        }
-    }
+            handlers.retain(|h| !is_ours(h));
+            !handlers.is_empty()
+        });
+        empty || !groups.is_empty()
+    });
 
     if let Some(cmd) = cmd {
         let mut handler = json!({
@@ -337,8 +393,7 @@ fn with_ours(
     }
 
     // Leave no empty husks behind on the way out.
-    hooks.retain(|_, v| v.as_array().map(|a| !a.is_empty()).unwrap_or(true));
-    if hooks.is_empty() {
+    if hooks.is_empty() && !was_empty {
         root.remove("hooks");
     }
     Ok(())
@@ -464,6 +519,45 @@ mod tests {
             codex.command_for("C:/Joe's Apps/$tools/suavez.exe"),
             "& 'C:/Joe''s Apps/$tools/suavez.exe' hook --agent codex"
         );
+    }
+
+    #[test]
+    fn leave_unrelated_programs_and_empty_groups_alone() {
+        let original = json!({"hooks": {
+            "Unused": [],
+            "Stop": [{"hooks": []}, {"hooks": [
+                {"type":"command", "command":"python C:/projects/suavez/tools/report.py hook"},
+                {"type":"command", "command":"\"/x/suavez-helper\" hook --agent codex"},
+                {"type":"command", "command":"echo \"/x/suavez\" hook"},
+                {"type":"command", "command":"\"/x/suavez\" hook --agent codex && echo done"}
+            ]}]
+        }});
+        assert!(!has_ours(&original));
+        let mut s = original.clone();
+        ours(&mut s, Some(CMD)).unwrap();
+        ours(&mut s, None).unwrap();
+        assert_eq!(s, original);
+        for cmd in [
+            "& 'C:/Joe''s Apps/suavez.exe' hook --agent codex",
+            "\"C:/apps/suavez-0.0.3-x64.exe\" hook",
+        ] {
+            assert!(is_ours(&json!({"type":"command", "command":cmd})));
+        }
+    }
+
+    #[test]
+    fn any_remaining_event_can_be_repaired() {
+        let i = get(Agent::Codex).unwrap();
+        let cmd = i.command_for("C:/apps/suavez.exe");
+        let mut original = json!({});
+        with_ours(&mut original, Some(&cmd), i).unwrap();
+        for (event, _) in i.events {
+            let mut s = original.clone();
+            s["hooks"].as_object_mut().unwrap().remove(*event);
+            assert!(has_ours(&s));
+            with_ours(&mut s, Some(&cmd), i).unwrap();
+            assert_eq!(s, original);
+        }
     }
 
     #[test]

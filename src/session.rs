@@ -87,10 +87,13 @@ impl Session {
         self.since.saturating_sub(self.turn_started)
     }
 
-    /// Identifies one stretch in a state, so "seen" and "announced" apply to
-    /// this finish rather than every future one.
-    fn episode(&self) -> (String, u64) {
-        (self.id.clone(), self.since)
+    /// Agents can use the same raw session ID. Keep click targets distinct.
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.agent.slug(), self.id)
+    }
+
+    fn episode(&self) -> (String, State, u64) {
+        (self.key(), self.state, self.since)
     }
 
     fn wants_you(&self) -> bool {
@@ -264,10 +267,23 @@ pub fn ingest(stdin: &str, agent: Agent, now: u64) -> Result<(), String> {
             .unwrap_or_default();
     }
     let dir = dir().ok_or("no config directory in environment")?;
-    let name = file_name(&input.session_id).ok_or("hook input has no session_id")?;
-    let path = dir.join(name);
+    ingest_in(&dir, &input, agent, now)
+}
 
-    match fold(read(&path), &input, agent, now) {
+fn ingest_in(dir: &Path, input: &HookInput, agent: Agent, now: u64) -> Result<(), String> {
+    let name = file_name(&input.session_id).ok_or("hook input has no session_id")?;
+    let path = dir.join(format!("{}.{name}", agent.slug()));
+    let legacy = dir.join(name);
+    // Only claim a pre-upgrade file when both its owner and raw ID match.
+    if !path.exists() && read(&legacy).is_some_and(|s| s.agent == agent && s.id == input.session_id)
+    {
+        if let Err(e) = std::fs::rename(&legacy, &path) {
+            if !path.exists() {
+                return Err(format!("could not migrate {}: {e}", legacy.display()));
+            }
+        }
+    }
+    match fold(read(&path), input, agent, now) {
         Change::Remove => match std::fs::remove_file(&path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 Err(format!("could not remove {}: {e}", path.display()))
@@ -284,7 +300,7 @@ pub fn ingest(stdin: &str, agent: Agent, now: u64) -> Result<(), String> {
             if let Some(pane) = crate::wezterm::current() {
                 s.pane = Some(pane);
             }
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             let json = serde_json::to_string(&s).map_err(|e| e.to_string())?;
             // A temp name per process: two hooks for one session can overlap
             // (parallel tool calls), and a shared temp file would interleave.
@@ -389,9 +405,9 @@ pub struct Rules {
 pub struct Tracker {
     /// Episodes already announced (or deliberately not), so a rescan never
     /// repeats a toast.
-    announced: HashSet<(String, u64)>,
+    announced: HashSet<(String, State, u64)>,
     /// Episodes the user has acknowledged; they no longer colour the icon.
-    seen: HashSet<(String, u64)>,
+    seen: HashSet<(String, State, u64)>,
     primed: bool,
 }
 
@@ -418,7 +434,7 @@ impl Tracker {
                 || (rules.quiet_in_claude_desktop
                     && s.terminal.as_ref().is_some_and(|t| t.notifies_itself()))
         };
-        let live: HashSet<(String, u64)> = sessions.iter().map(Session::episode).collect();
+        let live: HashSet<(String, State, u64)> = sessions.iter().map(Session::episode).collect();
         self.announced.retain(|k| live.contains(k));
         self.seen.retain(|k| live.contains(k));
 
@@ -434,12 +450,12 @@ impl Tracker {
                 self.announced.insert(key);
                 continue;
             }
-            let name = &names[&s.id];
+            let name = &names[&s.key()];
             match s.state {
                 State::Done => {
                     if rules.notify_done && s.turn_secs() >= rules.min_turn_secs && !quiet(s) {
                         toasts.push(Toast {
-                            session: s.id.clone(),
+                            session: s.key(),
                             title: format!("Your turn in {name}"),
                             body: format!(
                                 "{} finished after {}.",
@@ -458,7 +474,7 @@ impl Tracker {
                     }
                     if rules.notify_needs_you && !quiet(s) {
                         toasts.push(Toast {
-                            session: s.id.clone(),
+                            session: s.key(),
                             title: format!("{name} needs you"),
                             body: if s.message.is_empty() {
                                 format!("{} is waiting on you.", s.agent.name())
@@ -490,6 +506,8 @@ impl Tracker {
 
     pub fn mark_seen(&mut self, s: &Session) {
         if s.wants_you() {
+            // Acknowledgement also cancels a pending permission reminder.
+            self.announced.insert(s.episode());
             self.seen.insert(s.episode());
         }
     }
@@ -533,7 +551,7 @@ pub fn display_names(sessions: &[Session]) -> HashMap<String, String> {
             } else {
                 b
             };
-            (s.id.clone(), name)
+            (s.key(), name)
         })
         .collect()
 }
@@ -673,8 +691,64 @@ mod tests {
         b.id = "2222".into();
         b.agent = Agent::Codex;
         let names = display_names(&[a, b]);
-        assert_eq!(names["1111"], "cota");
-        assert_eq!(names["2222"], "cota (Codex)");
+        assert_eq!(names["claude:1111"], "cota");
+        assert_eq!(names["codex:2222"], "cota (Codex)");
+    }
+
+    #[test]
+    fn same_id_across_agents_has_independent_files_and_click_targets() {
+        let dir = std::env::temp_dir().join(format!(
+            "suavez-session-{}-{}",
+            std::process::id(),
+            crate::util::now_unix()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let a = Session {
+            terminal_checked: true,
+            ..done("abc", 55, 100)
+        };
+        let b = Session {
+            agent: Agent::Codex,
+            ..a.clone()
+        };
+        let names = display_names(&[a.clone(), b.clone()]);
+        assert_eq!(names.len(), 2);
+        let mut tracker = Tracker::default();
+        tracker.update(&[], 0, &RULES, &|_| false);
+        tracker.mark_seen(&a);
+        let toasts = tracker.update(&[a.clone(), b.clone()], 100, &RULES, &|_| false);
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].session, b.key());
+
+        let legacy = dir.join("abc.json");
+        std::fs::write(&legacy, serde_json::to_vec(&a).unwrap()).unwrap();
+        let codex = dir.join("codex.abc.json");
+        std::fs::write(&codex, serde_json::to_vec(&b).unwrap()).unwrap();
+        ingest_in(&dir, &ev("PermissionRequest"), Agent::Claude, 101).unwrap();
+        assert!(!legacy.exists());
+        let claude = dir.join("claude.abc.json");
+        assert_eq!(read(&claude).unwrap().state, State::NeedsYou);
+        assert_eq!(read(&codex).unwrap(), b);
+        ingest_in(&dir, &ev("SessionEnd"), Agent::Codex, 102).unwrap();
+        assert!(!codex.exists());
+        assert!(claude.exists());
+        std::fs::remove_file(claude).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn seen_during_grace_cancels_the_pending_reminder() {
+        let mut t = Tracker::default();
+        t.update(&[], 0, &RULES, &|_| false);
+        let s = Session {
+            state: State::NeedsYou,
+            ..done("abc", 55, 100)
+        };
+        let sessions = std::slice::from_ref(&s);
+        t.update(sessions, 101, &RULES, &|_| false);
+        t.mark_seen(&s);
+        assert_eq!(t.next_due(sessions, &RULES), None);
+        assert!(t.update(sessions, 108, &RULES, &|_| false).is_empty());
     }
 
     #[test]
@@ -810,12 +884,12 @@ mod tests {
     #[test]
     fn duplicate_folders_get_told_apart() {
         let names = display_names(&[done("1111x", 1, 9), done("2222y", 1, 9)]);
-        assert_eq!(names["1111x"], "1111x");
+        assert_eq!(names["claude:1111x"], "1111x");
         let mut a = done("1111", 1, 9);
         let mut b = done("2222", 1, 9);
         a.cwd = "/x/cota".into();
         b.cwd = "/y/cota".into();
         let names = display_names(&[a, b]);
-        assert_eq!(names["1111"], "cota #1111");
+        assert_eq!(names["claude:1111"], "cota #1111");
     }
 }
