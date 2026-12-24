@@ -6,6 +6,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=assets/app.manifest");
     println!("cargo:rerun-if-changed=assets/icon.ico");
+    println!("cargo:rerun-if-changed=assets/setup.rc");
 }
 
 #[cfg(windows)]
@@ -18,6 +19,7 @@ fn embed_windows_resources() {
     if std::path::Path::new("assets/app.manifest").exists() {
         res.set_manifest_file("assets/app.manifest");
     }
+    res.append_rc_content(include_str!("assets/setup.rc"));
     res.set("FileDescription", "Sua Vez");
     res.set("ProductName", "Sua Vez");
     res.set("LegalCopyright", "MIT licensed");

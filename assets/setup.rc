@@ -1,0 +1,27 @@
+// winresource invokes rc.exe without the Windows SDK include paths.
+#define DS_SETFONT 0x40
+#define DS_MODALFRAME 0x80
+#define DS_CENTER 0x800
+#define WS_POPUP 0x80000000
+#define WS_CAPTION 0x00C00000
+#define WS_SYSMENU 0x00080000
+#define WS_TABSTOP 0x00010000
+#define SS_ETCHEDHORZ 0x10
+#define IDOK 1
+#define IDCANCEL 2
+
+SUAVEZ_SETUP DIALOGEX 0, 0, 266, 172
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Sua Vez"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT "Connect your coding agents", -1, 12, 10, 242, 12
+    LTEXT "Sua Vez adds hooks to the agents you select. You can change these later in Settings > Integrations.", -1, 12, 26, 242, 22
+    AUTOCHECKBOX "", 101, 12, 51, 242, 14, WS_TABSTOP
+    AUTOCHECKBOX "", 102, 12, 69, 242, 14, WS_TABSTOP
+    AUTOCHECKBOX "", 103, 12, 87, 242, 14, WS_TABSTOP
+    CONTROL "", -1, "Static", SS_ETCHEDHORZ, 12, 108, 242, 1
+    AUTOCHECKBOX "", 104, 12, 116, 242, 14, WS_TABSTOP
+    PUSHBUTTON "Skip", IDCANCEL, 108, 142, 54, 19
+    DEFPUSHBUTTON "Connect selected", IDOK, 168, 142, 86, 19
+END
