@@ -28,6 +28,7 @@ mod app;
 mod art;
 mod autostart;
 mod config;
+mod diagnostics;
 mod hooks;
 mod icon;
 mod log;
@@ -54,6 +55,8 @@ usage:
   suavez                    run in the tray (or summon the running copy)
   suavez install [agent]    connect to every installed agent, or just one
   suavez uninstall [agent]  disconnect from every agent, or just one
+  suavez repair [agent]     repair incomplete connections only
+  suavez diagnostics        show hook status, backups and recent problems
   suavez status             print connections and what every session is doing
   suavez hook [--agent a]   what the agents run; reads the event on stdin
 
@@ -236,6 +239,35 @@ fn cli(cmd: &str, arg: Option<&str>) -> i32 {
             }
             code
         }
+        "diagnostics" => {
+            print!("{}", diagnostics::report(true));
+            0
+        }
+        "repair" => {
+            if util::running_from_temporary_place() {
+                eprintln!("Move Sua Vez to Applications before repairing hooks.");
+                return 1;
+            }
+            let list = match targets(arg, false) {
+                Ok(list) => list,
+                Err(e) => {
+                    eprintln!("suavez: {e}");
+                    return 2;
+                }
+            };
+            let mut code = 0;
+            for i in list {
+                match i.repoint() {
+                    Ok(true) => println!("{} repaired. Restart open agent sessions.", i.label()),
+                    Ok(false) => println!("{} unchanged · {}", i.label(), i.health().label()),
+                    Err(e) => {
+                        eprintln!("{} · {e}", i.label());
+                        code = 1;
+                    }
+                }
+            }
+            code
+        }
         "status" => {
             status();
             0
@@ -259,14 +291,7 @@ fn status() {
     let now = util::now_unix();
     let cfg = config::Config::load();
     for i in &hooks::INTEGRATIONS {
-        let state = if i.is_installed() {
-            "connected"
-        } else if i.available() {
-            "not connected (run `suavez install`)"
-        } else {
-            "not installed"
-        };
-        println!("{:<24} {state}", i.label());
+        println!("{:<24} {}", i.label(), i.health().label());
     }
     let sessions = session::load_all(now, cfg.stale_hours * 3600);
     println!();

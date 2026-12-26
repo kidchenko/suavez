@@ -71,6 +71,8 @@ Everything you set once lives under **Settings ▸**:
 | **Quiet while its terminal is in front** | No notification while you're already in the session's terminal (in WezTerm, its pane). On by default. |
 | **Quiet for Claude Desktop sessions** | No notification for Claude Code sessions inside Claude Desktop, which sends its own. The bubble still turns. On by default. |
 | **Integrations ▸** | Check or uncheck an agent to add or remove its hooks. You can also ask Sua Vez to connect newly detected agents automatically. |
+| **Send test notification** | Send one notification immediately, even when an agent is in front. |
+| **Diagnostics…** | See the app version, connection status, and up to three recent warnings or errors on this computer. |
 | **Run at login** | Per-user, no admin. |
 | **Forget all sessions** | For a session stuck on "working" after a terminal crashed. Live sessions come back with their next event. |
 | **Edit config file…** | Opens `config.json`. [See below.](#configuration) |
@@ -187,6 +189,9 @@ suavez install codex      # or just one: claude, codex or gemini
 suavez uninstall codex    # disconnect just Codex
 suavez uninstall          # disconnect from all of them
 suavez status             # connections, and what every session is doing
+suavez diagnostics        # status, paths, existing backups and recent errors
+suavez repair             # repair incomplete integrations
+suavez repair codex       # check just Codex
 ```
 
 Uninstalling through the Windows installer, winget, Chocolatey or Homebrew
@@ -198,6 +203,31 @@ Package managers run `suavez uninstall --package` instead, because Homebrew
 runs it on upgrades too. It takes the hooks out the same way, but the next copy
 of Sua Vez restores only the agents that were connected. After `brew upgrade`, open
 Sua Vez once (or sign in again, with **Run at login** on).
+
+### Checking and repairing connections
+
+Open **Settings → Integrations** to see each agent's status.
+
+| Status | What to do |
+|---|---|
+| Connected | The expected hook entries are in place. Start a new agent session after a change. In Codex, review any new or changed hooks with `/hooks`. |
+| Incomplete | Some entries are missing, duplicated, or outdated. Choose **Repair incomplete integrations** to refresh them. |
+| Disconnected | Check the agent to connect it. Repair leaves it alone. |
+| Not detected | Launch the agent once to create its settings folder. |
+| Error | Check **Settings → Diagnostics** for a missing permission or a settings file that needs attention. |
+
+If you removed every Sua Vez hook, reconnect the agent with its checkbox.
+The status reflects configuration. Use **Send test notification** to check
+that desktop notifications reach you. Diagnostics stay local. Review them
+before sharing, as errors may include file paths.
+
+Before changing an existing agent settings file, Sua Vez saves its exact
+previous contents beside it as `hooks.json.suavez.bak` or
+`settings.json.suavez.bak`. Each change replaces the previous backup.
+A failed backup stops the edit. An unchanged file keeps its existing backup.
+Treat backups as private because they contain the agent's settings.
+To undo a change, quit Sua Vez and the agent and compare the backup with the
+current file before restoring it.
 
 ## How it works
 

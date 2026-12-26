@@ -9,6 +9,7 @@
 use crate::agent::Agent;
 use crate::art::{self, Ink};
 use crate::config::Config;
+use crate::hooks::Health;
 use crate::icon::{self, Face};
 use crate::log::{lerror, linfo, lwarn};
 use crate::session::{self, Overall, Rules, Session, State, Tracker};
@@ -31,6 +32,9 @@ const ID_NOTIFY_DONE: &str = "notify-done";
 const ID_NOTIFY_NEEDS: &str = "notify-needs";
 const ID_QUIET_FOCUSED: &str = "quiet-focused";
 const ID_QUIET_DESKTOP: &str = "quiet-desktop";
+const ID_REPAIR: &str = "repair-integrations";
+const ID_DIAGNOSTICS: &str = "diagnostics";
+const ID_TEST_NOTIFICATION: &str = "test-notification";
 const ID_AUTO_CONNECT: &str = "auto-connect";
 const ID_CONNECT: &str = "connect:";
 const ID_FORGET: &str = "forget";
@@ -72,6 +76,7 @@ pub struct App {
     tracker: Tracker,
     /// Agents whose hooks are in place, as of the last look.
     connected: Vec<Agent>,
+    health: Vec<Health>,
     detected: Vec<Agent>,
 
     // What is on screen, so a scan only repaints what changed.
@@ -119,6 +124,7 @@ impl App {
             sessions: Vec::new(),
             tracker: Tracker::default(),
             connected: Vec::new(),
+            health: Vec::new(),
             detected: Vec::new(),
             face: Face::Idle,
             menu_sig: String::new(),
@@ -235,7 +241,54 @@ impl App {
     }
 
     fn refresh_connections(&mut self) {
-        self.connected = hooks::installed().iter().map(|i| i.agent).collect();
+        self.health = hooks::INTEGRATIONS.iter().map(|i| i.health()).collect();
+        self.connected = hooks::INTEGRATIONS
+            .iter()
+            .zip(&self.health)
+            .filter(|(_, health)| health.has_hooks())
+            .map(|(i, _)| i.agent)
+            .collect();
+    }
+
+    fn repair_integrations(&mut self) {
+        if running_from_temporary_place() {
+            return;
+        }
+        let mut repaired = Vec::new();
+        let mut failures = Vec::new();
+        for (i, health) in hooks::INTEGRATIONS.iter().zip(&self.health) {
+            if *health != Health::Incomplete {
+                continue;
+            }
+            match i.repoint() {
+                Ok(true) => repaired.push(i.label()),
+                Ok(false) => {}
+                Err(e) => {
+                    lerror!("repair failed for {}: {e}", i.agent.slug());
+                    failures.push(i.label());
+                }
+            }
+        }
+        self.refresh_connections();
+        if !failures.is_empty() {
+            notify::show(
+                "Some integrations need attention",
+                &failures.join(", "),
+                Some("See Settings → Diagnostics."),
+            );
+        } else if !repaired.is_empty() {
+            notify::show(
+                "Integrations repaired",
+                &repaired.join(", "),
+                Some("Restart open agent sessions."),
+            );
+        } else {
+            notify::show(
+                "No changes needed",
+                "No incomplete integrations found.",
+                None,
+            );
+        }
     }
 
     pub fn handle(&mut self, event: UserEvent) -> Flow {
@@ -278,6 +331,13 @@ impl App {
                 self.cfg.quiet_in_claude_desktop = !self.cfg.quiet_in_claude_desktop;
                 self.save();
             }
+            ID_REPAIR => self.repair_integrations(),
+            ID_DIAGNOSTICS => crate::diagnostics::show(),
+            ID_TEST_NOTIFICATION => notify::show(
+                "Sua Vez test notification",
+                "Notifications are working on this device.",
+                None,
+            ),
             ID_AUTO_CONNECT => {
                 let enable = self.cfg.auto_connect != Some(true);
                 self.detected = Self::detect_agents();
@@ -639,7 +699,7 @@ impl App {
         let autostart_on = autostart::is_enabled();
         let sig = format!(
             "{header}|{rows:?}|{:?}|{:?}|{:?}|{}{}{}{}{autostart_on}{}",
-            self.connected,
+            self.health,
             self.detected,
             self.cfg.auto_connect,
             self.cfg.notify_done,
@@ -725,14 +785,11 @@ impl App {
         ));
         let _ = settings.append(&PredefinedMenuItem::separator());
         let integrations = Submenu::new("Integrations", true);
-        for i in &hooks::INTEGRATIONS {
-            let on = self.connected.contains(&i.agent);
-            let available = on || self.detected.contains(&i.agent);
-            let label = if available {
-                i.label()
-            } else {
-                format!("{} (not detected)", i.label())
-            };
+        for (i, health) in hooks::INTEGRATIONS.iter().zip(&self.health) {
+            let on = health.has_hooks();
+            let available = !matches!(health, Health::Error(_) | Health::NotDetected)
+                && (on || !running_from_temporary_place());
+            let label = format!("{} · {}", i.label(), health.label());
             let _ = integrations.append(&CheckMenuItem::with_id(
                 format!("{ID_CONNECT}{}", i.agent.slug()),
                 label,
@@ -749,7 +806,25 @@ impl App {
             self.cfg.auto_connect == Some(true),
             None,
         ));
+        let _ = integrations.append(&MenuItem::with_id(
+            ID_REPAIR,
+            "Repair incomplete integrations",
+            !running_from_temporary_place() && self.health.contains(&Health::Incomplete),
+            None,
+        ));
         let _ = settings.append(&integrations);
+        let _ = settings.append(&MenuItem::with_id(
+            ID_TEST_NOTIFICATION,
+            "Send test notification",
+            true,
+            None,
+        ));
+        let _ = settings.append(&MenuItem::with_id(
+            ID_DIAGNOSTICS,
+            "Diagnostics…",
+            true,
+            None,
+        ));
         let _ = settings.append(&PredefinedMenuItem::separator());
         let _ = settings.append(&CheckMenuItem::with_id(
             ID_AUTOSTART,

@@ -20,7 +20,32 @@ use crate::agent::Agent;
 #[cfg(windows)]
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Map, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Health {
+    Connected,
+    Incomplete,
+    Disconnected,
+    NotDetected,
+    Error(String),
+}
+
+impl Health {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Connected => "Connected",
+            Self::Incomplete => "Incomplete",
+            Self::Disconnected => "Disconnected",
+            Self::NotDetected => "Not detected",
+            Self::Error(_) => "Error",
+        }
+    }
+
+    pub fn has_hooks(&self) -> bool {
+        matches!(self, Self::Connected | Self::Incomplete)
+    }
+}
 
 pub struct Integration {
     pub agent: Agent,
@@ -166,89 +191,214 @@ impl Integration {
         }
     }
 
-    pub fn is_installed(&self) -> bool {
-        let Some(settings) = self.read().ok().flatten() else {
-            return false;
-        };
-        has_ours(&settings)
+    /// Configuration health only. The agent owns execution and hook trust.
+    pub fn health(&self) -> Health {
+        match self
+            .read()
+            .and_then(|settings| self.inspect(&settings.value))
+        {
+            Ok(Health::Disconnected) if !self.available() => Health::NotDetected,
+            Ok(state) => state,
+            Err(e) => Health::Error(e),
+        }
     }
 
-    /// If connected, but through a different copy of the binary (an upgrade to
-    /// a new folder, a dev build swapped for the installed one) or with an
-    /// older set of events, rewrite the entries for this one. Returns whether
-    /// anything changed.
-    pub fn repoint(&self) -> Result<bool, String> {
-        if !self.is_installed() {
-            return Ok(false);
+    fn inspect(&self, value: &Value) -> Result<Health, String> {
+        if !has_ours(value) {
+            return Ok(Health::Disconnected);
         }
-        let (Some(cmd), Some(settings)) = (self.command(), self.read()?) else {
-            return Ok(false);
-        };
-        let mut wanted = settings.clone();
-        with_ours(&mut wanted, Some(&cmd), self)?;
-        if wanted == settings {
-            return Ok(false);
-        }
-        self.write(&wanted).map(|()| true)
-    }
-
-    pub fn install(&self) -> Result<(), String> {
         let cmd = self
             .command()
             .ok_or("could not resolve the executable path")?;
-        let mut settings = self.read()?.unwrap_or_else(|| json!({}));
-        with_ours(&mut settings, Some(&cmd), self)?;
-        self.write(&settings)
+        let expected = self.handler(&cmd);
+        let events = value["hooks"].as_object().ok_or("invalid hooks")?;
+        for (event, matcher) in self.events {
+            let mut found = false;
+            for group in events
+                .get(*event)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                for handler in group["hooks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|h| is_ours(h))
+                {
+                    if found
+                        || group.get("matcher").and_then(Value::as_str) != *matcher
+                        || *handler != expected
+                    {
+                        return Ok(Health::Incomplete);
+                    }
+                    found = true;
+                }
+            }
+            if !found {
+                return Ok(Health::Incomplete);
+            }
+        }
+        for (name, groups) in events {
+            if !self.events.iter().any(|(event, _)| event == name)
+                && groups
+                    .as_array()
+                    .is_some_and(|g| g.iter().any(group_has_ours))
+            {
+                return Ok(Health::Incomplete);
+            }
+        }
+        Ok(Health::Connected)
+    }
+
+    fn handler(&self, cmd: &str) -> Value {
+        let mut handler = json!({"type":"command","command":cmd,"timeout":self.timeout});
+        if self.agent == Agent::Codex {
+            // Codex also uses the status message as the title in /hooks.
+            handler["statusMessage"] = json!("Sua Vez");
+        }
+        handler
+    }
+
+    pub fn is_installed(&self) -> bool {
+        self.health().has_hooks()
+    }
+
+    /// A disconnected agent stays disconnected, even if its folder exists.
+    pub fn repoint(&self) -> Result<bool, String> {
+        let settings = self.read()?;
+        if self.inspect(&settings.value)? != Health::Incomplete {
+            return Ok(false);
+        }
+        self.connect(settings)
+    }
+
+    fn connect(&self, settings: Settings) -> Result<bool, String> {
+        let cmd = self
+            .command()
+            .ok_or("could not resolve the executable path")?;
+        settings.apply(self, Some(&cmd))
+    }
+
+    pub fn install(&self) -> Result<(), String> {
+        self.connect(self.read()?).map(|_| ())
     }
 
     pub fn uninstall(&self) -> Result<(), String> {
-        let Some(mut settings) = self.read()? else {
-            return Ok(());
-        };
-        let before = settings.clone();
-        with_ours(&mut settings, None, self)?;
-        if settings == before {
-            return Ok(());
-        }
-        self.write(&settings)
+        self.read()?.apply(self, None).map(|_| ())
     }
 
-    /// `Ok(None)` for no file yet, which is not an error: install creates it.
-    fn read(&self) -> Result<Option<Value>, String> {
-        let path = self
-            .settings_path()
-            .ok_or("no home directory in environment")?;
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    fn read(&self) -> Result<Settings, String> {
+        Settings::load(
+            self.settings_path()
+                .ok_or("no home directory in environment")?,
+        )
+    }
+}
+
+/// Keep the exact input, including a possible BOM and the user's formatting.
+struct Settings {
+    path: PathBuf,
+    original: Option<String>,
+    value: Value,
+}
+
+impl Settings {
+    fn load(path: PathBuf) -> Result<Self, String> {
+        let original = read_text(&path)?;
+        let text = original
+            .as_deref()
+            .unwrap_or("")
+            .trim_start_matches('\u{feff}');
+        let value: Value = if text.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(text)
+                .map_err(|e| format!("{} is not valid JSON ({e}); left it alone", path.display()))?
         };
-        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        if text.trim().is_empty() {
-            return Ok(None);
+        if !value.is_object()
+            || value.get("hooks").is_some_and(|hooks| {
+                !hooks
+                    .as_object()
+                    .is_some_and(|events| events.values().all(Value::is_array))
+            })
+        {
+            return Err(format!(
+                "Unexpected hook settings in {}. No changes made.",
+                path.display()
+            ));
         }
-        serde_json::from_str(text)
-            .map(Some)
-            .map_err(|e| format!("{} is not valid JSON ({e}); left it alone", path.display()))
+        Ok(Self {
+            path,
+            original,
+            value,
+        })
     }
 
-    fn write(&self, settings: &Value) -> Result<(), String> {
-        let path = self
-            .settings_path()
-            .ok_or("no home directory in environment")?;
-        if let Some(dir) = path.parent() {
+    fn apply(self, integration: &Integration, command: Option<&str>) -> Result<bool, String> {
+        let mut wanted = self.value.clone();
+        with_ours(&mut wanted, command, integration)?;
+        if wanted == self.value {
+            return Ok(false);
+        }
+        let mut text = serde_json::to_string_pretty(&wanted).map_err(|e| e.to_string())?;
+        text.push('\n');
+        if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        let mut text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-        text.push('\n');
-        let tmp = path.with_extension("json.suavez-tmp");
-        std::fs::write(&tmp, text)
-            .map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).map_err(|e| {
+        if read_text(&self.path)? != self.original {
+            return Err(format!(
+                "{} changed during the update. Please retry.",
+                self.path.display()
+            ));
+        }
+        if let Some(original) = self.original {
+            replace(&backup_path(&self.path), &original)?;
+        }
+        replace(&self.path, &text)?;
+        Ok(true)
+    }
+}
+
+fn read_text(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("could not read {}: {e}", path.display())),
+    }
+}
+
+pub fn backup_path(path: &Path) -> PathBuf {
+    path.with_extension("json.suavez.bak")
+}
+
+fn replace(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let tmp = path.with_file_name(format!(
+        "{}.{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&tmp)
+        .map_err(|e| format!("could not create {}: {e}", tmp.display()))?;
+    let result = file
+        .write_all(text.as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    result
+        .and_then(|_| std::fs::rename(&tmp, path))
+        .map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             format!("could not replace {}: {e}", path.display())
         })
-    }
 }
 
 /// Every integration that is connected.
@@ -414,15 +564,7 @@ fn with_ours(
     });
 
     if let Some(cmd) = cmd {
-        let mut handler = json!({
-            "type": "command",
-            "command": cmd,
-            "timeout": integration.timeout,
-        });
-        if integration.agent == Agent::Codex {
-            // Codex also uses the status message as the title in /hooks.
-            handler["statusMessage"] = json!("Sua Vez");
-        }
+        let handler = integration.handler(cmd);
         for (event, matcher) in integration.events {
             let mut group = Map::new();
             if let Some(m) = matcher {
@@ -615,6 +757,64 @@ mod tests {
             with_ours(&mut s, Some(&cmd), i).unwrap();
             assert_eq!(s, original);
         }
+    }
+
+    #[test]
+    fn health_checks_the_command_and_every_event() {
+        let i = get(Agent::Codex).unwrap();
+        let mut s = json!({});
+        assert_eq!(i.inspect(&s).unwrap(), Health::Disconnected);
+        let cmd = i.command().unwrap();
+        with_ours(&mut s, Some(&cmd), i).unwrap();
+        assert_eq!(i.inspect(&s).unwrap(), Health::Connected);
+        let mut missing = s.clone();
+        missing["hooks"]
+            .as_object_mut()
+            .unwrap()
+            .remove("SessionEnd");
+        assert_eq!(i.inspect(&missing).unwrap(), Health::Incomplete);
+        let mut duplicate = s.clone();
+        duplicate["hooks"]["Stop"]
+            .as_array_mut()
+            .unwrap()
+            .push(s["hooks"]["Stop"][0].clone());
+        assert_eq!(i.inspect(&duplicate).unwrap(), Health::Incomplete);
+        s["hooks"]["Stop"][0]["hooks"][0]["command"] = json!("\"/old/suavez\" hook --agent codex");
+        assert_eq!(i.inspect(&s).unwrap(), Health::Incomplete);
+    }
+
+    #[test]
+    fn backups_preserve_exact_bytes_and_fail_closed() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!(
+            "suavez-backup-{}-{}",
+            std::process::id(),
+            crate::util::now_unix()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let backup = backup_path(&path);
+        let load = || Settings::load(path.clone()).unwrap();
+        let before = "\u{feff}{ \"theme\" : \"light\" }\r\n";
+        fs::write(&path, before).unwrap();
+        fs::create_dir(&backup).unwrap();
+        assert!(load().apply(claude(), Some(CMD)).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        fs::remove_dir(&backup).unwrap();
+        assert!(load().apply(claude(), Some(CMD)).unwrap());
+        assert!(!load().apply(claude(), Some(CMD)).unwrap());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), before);
+        let installed = fs::read_to_string(&path).unwrap();
+        assert!(load().apply(claude(), None).unwrap());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), installed);
+        let stale = load();
+        fs::write(&path, "invalid").unwrap();
+        assert!(stale.apply(claude(), Some(CMD)).is_err());
+        assert!(Settings::load(path.clone()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "invalid");
+        fs::remove_file(path).unwrap();
+        fs::remove_file(backup).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]
