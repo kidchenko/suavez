@@ -17,6 +17,8 @@
 //! starts, so a change reaches new sessions, not ones already open.
 
 use crate::agent::Agent;
+#[cfg(windows)]
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 
@@ -146,23 +148,29 @@ impl Integration {
     pub fn command(&self) -> Option<String> {
         let exe = std::env::current_exe().ok()?;
         let exe = exe.to_string_lossy().replace('\\', "/");
-        Some(match self.agent {
+        Some(self.command_for(&exe))
+    }
+
+    fn command_for(&self, exe: &str) -> String {
+        match self.agent {
+            // Codex can use either PowerShell or cmd.exe. Pass a single
+            // UTF-16LE script argument so neither shell expands the path.
+            #[cfg(windows)]
+            Agent::Codex => {
+                let script = format!("& '{}' hook --agent codex", exe.replace('\'', "''"));
+                let bytes: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                format!("{POWERSHELL}{}", STANDARD.encode(bytes))
+            }
             Agent::Claude => format!("\"{exe}\" hook"),
             other => format!("\"{exe}\" hook --agent {}", other.slug()),
-        })
+        }
     }
 
     pub fn is_installed(&self) -> bool {
         let Some(settings) = self.read().ok().flatten() else {
             return false;
         };
-        let event = self.events.last().map(|(e, _)| *e).unwrap_or("");
-        settings
-            .get("hooks")
-            .and_then(|h| h.get(event))
-            .and_then(Value::as_array)
-            .map(|groups| groups.iter().any(group_has_ours))
-            .unwrap_or(false)
+        has_ours(&settings)
     }
 
     /// If connected, but through a different copy of the binary (an upgrade to
@@ -177,7 +185,7 @@ impl Integration {
             return Ok(false);
         };
         let mut wanted = settings.clone();
-        with_ours(&mut wanted, Some(&cmd), self.events, self.timeout)?;
+        with_ours(&mut wanted, Some(&cmd), self)?;
         if wanted == settings {
             return Ok(false);
         }
@@ -189,7 +197,7 @@ impl Integration {
             .command()
             .ok_or("could not resolve the executable path")?;
         let mut settings = self.read()?.unwrap_or_else(|| json!({}));
-        with_ours(&mut settings, Some(&cmd), self.events, self.timeout)?;
+        with_ours(&mut settings, Some(&cmd), self)?;
         self.write(&settings)
     }
 
@@ -198,7 +206,7 @@ impl Integration {
             return Ok(());
         };
         let before = settings.clone();
-        with_ours(&mut settings, None, self.events, self.timeout)?;
+        with_ours(&mut settings, None, self)?;
         if settings == before {
             return Ok(());
         }
@@ -248,16 +256,110 @@ pub fn installed() -> Vec<&'static Integration> {
     INTEGRATIONS.iter().filter(|i| i.is_installed()).collect()
 }
 
-/// Ours, wherever the binary lived when it was installed: a moved or upgraded
-/// copy still recognises the old entry and replaces it.
+#[cfg(windows)]
+const POWERSHELL: &str = "powershell.exe -NoProfile -NonInteractive -EncodedCommand ";
+
+#[cfg(windows)]
+fn decode_codex(encoded: &str) -> Option<String> {
+    let bytes = STANDARD.decode(encoded).ok()?;
+    let mut pairs = bytes.chunks_exact(2);
+    let units: Vec<_> = pairs
+        .by_ref()
+        .map(|p| u16::from_le_bytes([p[0], p[1]]))
+        .collect();
+    if !pairs.remainder().is_empty() {
+        return None;
+    }
+    let script = String::from_utf16(&units).ok()?;
+    (script.starts_with("& '") && script.ends_with("' hook --agent codex")).then_some(script)
+}
+
+/// Match only the executable and arguments we write. A project or parent
+/// directory named "suavez" does not make a different program our hook.
 fn is_ours(hook: &Value) -> bool {
-    hook.get("command")
-        .and_then(Value::as_str)
-        .map(|c| {
-            let c = c.to_ascii_lowercase();
-            c.contains("suavez") && (c.trim_end().ends_with(" hook") || c.contains(" hook --agent"))
+    if hook["type"] != "command" {
+        return false;
+    }
+    let Some(command) = hook["command"].as_str() else {
+        return false;
+    };
+    #[cfg(windows)]
+    if let Some(encoded) = command.strip_prefix(POWERSHELL) {
+        return decode_codex(encoded).as_deref().is_some_and(owns_command);
+    }
+    owns_command(command)
+}
+
+fn owns_command(command: &str) -> bool {
+    let Some(exe) = [" hook", " hook --agent codex", " hook --agent gemini"]
+        .iter()
+        .find_map(|suffix| command.trim().strip_suffix(suffix))
+    else {
+        return false;
+    };
+    let exe = exe.strip_prefix("& ").unwrap_or(exe);
+    let path = if let Some(inner) = exe.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        if inner.contains('"') {
+            return false;
+        }
+        inner.to_owned()
+    } else if let Some(inner) = exe.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        if inner.replace("''", "").contains('\'') {
+            return false;
+        }
+        inner.replace("''", "'")
+    } else {
+        if exe != "suavez" && exe != "suavez.exe" {
+            return false;
+        }
+        exe.to_owned()
+    };
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if name == "suavez.exe" || name == "suavez" {
+        return true;
+    }
+    // The portable Windows release carries its version in the filename.
+    if let Some(version) = name
+        .strip_prefix("suavez-")
+        .and_then(|s| s.strip_suffix("-x64.exe"))
+    {
+        if version.split('.').count() == 3 && version.split('.').all(|s| s.parse::<u32>().is_ok()) {
+            return true;
+        }
+    }
+    std::env::current_exe().is_ok_and(|p| matches_copy(&path, &p))
+}
+
+fn matches_copy(stored: &str, current: &std::path::Path) -> bool {
+    // A generic renamed binary only owns hooks at its exact path.
+    let Some(name) = current.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let stored = stored.replace('\\', "/");
+    current.to_string_lossy().replace('\\', "/") == stored
+        || (name.to_ascii_lowercase().contains("suavez")
+            && stored
+                .rsplit('/')
+                .next()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name)))
+}
+
+/// Even a single surviving event is enough to repair a partial installation.
+fn has_ours(settings: &Value) -> bool {
+    settings
+        .get("hooks")
+        .and_then(Value::as_object)
+        .is_some_and(|events| {
+            events
+                .values()
+                .filter_map(Value::as_array)
+                .flatten()
+                .any(group_has_ours)
         })
-        .unwrap_or(false)
 }
 
 fn group_has_ours(group: &Value) -> bool {
@@ -274,12 +376,15 @@ fn group_has_ours(group: &Value) -> bool {
 fn with_ours(
     settings: &mut Value,
     cmd: Option<&str>,
-    events: &[(&str, Option<&str>)],
-    timeout: u64,
+    integration: &Integration,
 ) -> Result<(), String> {
     let root = settings
         .as_object_mut()
         .ok_or("the settings file is not a JSON object")?;
+    let had_hooks = root.contains_key("hooks");
+    if !had_hooks && cmd.is_none() {
+        return Ok(());
+    }
     let hooks = root
         .entry("hooks")
         .or_insert_with(|| Value::Object(Map::new()));
@@ -289,32 +394,41 @@ fn with_ours(
 
     // Every event, not just today's list: an event a newer version stopped
     // using still gets cleaned out.
-    for groups in hooks.values_mut() {
-        if let Value::Array(groups) = groups {
-            for group in groups.iter_mut() {
-                if let Some(Value::Array(hs)) = group.get_mut("hooks") {
-                    hs.retain(|h| !is_ours(h));
-                }
+    let was_empty = hooks.is_empty();
+    hooks.retain(|_, groups| {
+        let Some(groups) = groups.as_array_mut() else {
+            return true;
+        };
+        let empty = groups.is_empty();
+        groups.retain_mut(|group| {
+            let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            if handlers.is_empty() {
+                return true;
             }
-            groups.retain(|g| {
-                g.get("hooks")
-                    .and_then(Value::as_array)
-                    .map(|hs| !hs.is_empty())
-                    .unwrap_or(true)
-            });
-        }
-    }
+            handlers.retain(|h| !is_ours(h));
+            !handlers.is_empty()
+        });
+        empty || !groups.is_empty()
+    });
 
     if let Some(cmd) = cmd {
-        for (event, matcher) in events {
+        let mut handler = json!({
+            "type": "command",
+            "command": cmd,
+            "timeout": integration.timeout,
+        });
+        if integration.agent == Agent::Codex {
+            // Codex also uses the status message as the title in /hooks.
+            handler["statusMessage"] = json!("Sua Vez");
+        }
+        for (event, matcher) in integration.events {
             let mut group = Map::new();
             if let Some(m) = matcher {
                 group.insert("matcher".into(), json!(m));
             }
-            group.insert(
-                "hooks".into(),
-                json!([{ "type": "command", "command": cmd, "timeout": timeout }]),
-            );
+            group.insert("hooks".into(), json!([handler]));
             let groups = hooks.entry(*event).or_insert_with(|| json!([]));
             match groups.as_array_mut() {
                 Some(a) => a.push(Value::Object(group)),
@@ -324,8 +438,7 @@ fn with_ours(
     }
 
     // Leave no empty husks behind on the way out.
-    hooks.retain(|_, v| v.as_array().map(|a| !a.is_empty()).unwrap_or(true));
-    if hooks.is_empty() {
+    if hooks.is_empty() && !was_empty {
         root.remove("hooks");
     }
     Ok(())
@@ -340,8 +453,7 @@ mod tests {
         get(Agent::Claude).unwrap()
     }
     fn ours(s: &mut Value, cmd: Option<&str>) -> Result<(), String> {
-        let i = claude();
-        with_ours(s, cmd, i.events, i.timeout)
+        with_ours(s, cmd, claude())
     }
 
     #[test]
@@ -358,6 +470,7 @@ mod tests {
         assert_eq!(stop.len(), 2, "the user's own Stop hook survives");
         assert_eq!(stop[0]["hooks"][0]["command"], "say done");
         assert_eq!(stop[1]["hooks"][0]["command"], CMD);
+        assert!(stop[1]["hooks"][0].get("statusMessage").is_none());
         assert_eq!(s["hooks"]["PostToolUse"][0]["matcher"], "*");
         assert_eq!(s["hooks"]["PermissionRequest"][0]["matcher"], "*");
         assert!(s["hooks"]["Stop"][1].get("matcher").is_none());
@@ -403,29 +516,105 @@ mod tests {
     fn each_agent_gets_its_own_events_and_units() {
         let codex = get(Agent::Codex).unwrap();
         let mut s = json!({});
-        with_ours(
-            &mut s,
-            Some("\"/x/suavez\" hook --agent codex"),
-            codex.events,
-            codex.timeout,
-        )
-        .unwrap();
+        with_ours(&mut s, Some("\"/x/suavez\" hook --agent codex"), codex).unwrap();
         assert_eq!(s["hooks"]["Stop"][0]["hooks"][0]["timeout"], 3);
         assert!(s["hooks"]["PostToolUse"][0].get("matcher").is_none());
+        for (event, _) in codex.events {
+            assert_eq!(s["hooks"][event][0]["hooks"][0]["statusMessage"], "Sua Vez");
+        }
 
         let gemini = get(Agent::Gemini).unwrap();
         let mut s = json!({});
-        with_ours(
-            &mut s,
-            Some("\"/x/suavez\" hook --agent gemini"),
-            gemini.events,
-            gemini.timeout,
-        )
-        .unwrap();
+        with_ours(&mut s, Some("\"/x/suavez\" hook --agent gemini"), gemini).unwrap();
         assert_eq!(s["hooks"]["AfterAgent"][0]["hooks"][0]["timeout"], 10_000);
+        assert!(s["hooks"]["AfterAgent"][0]["hooks"][0]
+            .get("statusMessage")
+            .is_none());
         assert!(s["hooks"].get("Stop").is_none());
-        with_ours(&mut s, None, gemini.events, gemini.timeout).unwrap();
+        with_ours(&mut s, None, gemini).unwrap();
         assert_eq!(s, json!({}), "--agent commands are recognised as ours");
+    }
+
+    #[test]
+    fn codex_upgrade_names_existing_hooks_once_and_keeps_other_handlers() {
+        let codex = get(Agent::Codex).unwrap();
+        let cmd = codex.command_for("C:/Program Files/Sua Vez/suavez.exe");
+        let other = json!({"type": "command", "command": "check", "statusMessage": "Check"});
+        let mut s = json!({"hooks": {"PermissionRequest": [{"hooks": [
+            other,
+            {"type": "command", "command": "\"C:/old/suavez.exe\" hook --agent codex", "timeout": 3}
+        ]}]}});
+        with_ours(&mut s, Some(&cmd), codex).unwrap();
+        let groups = s["hooks"]["PermissionRequest"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["hooks"], json!([other]));
+        assert_eq!(groups[1]["hooks"][0]["command"], cmd);
+        assert_eq!(groups[1]["hooks"][0]["statusMessage"], "Sua Vez");
+
+        let upgraded = s.clone();
+        with_ours(&mut s, Some(&cmd), codex).unwrap();
+        assert_eq!(s, upgraded);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn codex_invokes_quoted_paths_in_powershell() {
+        let codex = get(Agent::Codex).unwrap();
+        let cmd = codex.command_for("C:/Joe's Apps/$tools/suavez.exe");
+        assert!(is_ours(&json!({"type":"command", "command":cmd})));
+        assert_eq!(
+            decode_codex(cmd.strip_prefix(POWERSHELL).unwrap()).unwrap(),
+            "& 'C:/Joe''s Apps/$tools/suavez.exe' hook --agent codex"
+        );
+    }
+
+    #[test]
+    fn moved_copies_must_have_a_matching_suavez_name() {
+        let current = std::path::Path::new("/new/my-suavez.exe");
+        assert!(matches_copy("/old/my-suavez.exe", current));
+        assert!(!matches_copy("/old/other-suavez.exe", current));
+        let generic = std::path::Path::new("/new/tool.exe");
+        assert!(matches_copy("/new/tool.exe", generic));
+        assert!(!matches_copy("/old/tool.exe", generic));
+    }
+
+    #[test]
+    fn leave_unrelated_programs_and_empty_groups_alone() {
+        let original = json!({"hooks": {
+            "Unused": [],
+            "Stop": [{"hooks": []}, {"hooks": [
+                {"type":"command", "command":"python C:/projects/suavez/tools/report.py hook"},
+                {"type":"command", "command":"\"/x/suavez-helper\" hook --agent codex"},
+                {"type":"command", "command":"echo \"/x/suavez\" hook"},
+                {"type":"command", "command":"\"/x/suavez\" hook --agent codex && echo done"}
+            ]}]
+        }});
+        assert!(!has_ours(&original));
+        let mut s = original.clone();
+        ours(&mut s, Some(CMD)).unwrap();
+        ours(&mut s, None).unwrap();
+        assert_eq!(s, original);
+        for cmd in [
+            "& 'C:/Joe''s Apps/suavez.exe' hook --agent codex",
+            "\"C:/apps/suavez-0.0.3-x64.exe\" hook",
+        ] {
+            assert!(is_ours(&json!({"type":"command", "command":cmd})));
+        }
+    }
+
+    #[test]
+    fn any_remaining_event_can_be_repaired() {
+        let i = get(Agent::Codex).unwrap();
+        let cmd = i.command_for("C:/apps/suavez.exe");
+        let mut original = json!({});
+        with_ours(&mut original, Some(&cmd), i).unwrap();
+        for (event, _) in i.events {
+            let mut s = original.clone();
+            s["hooks"].as_object_mut().unwrap().remove(*event);
+            assert!(has_ours(&s));
+            with_ours(&mut s, Some(&cmd), i).unwrap();
+            assert_eq!(s, original);
+        }
     }
 
     #[test]

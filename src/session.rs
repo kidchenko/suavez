@@ -51,6 +51,8 @@ pub struct Session {
     pub state: State,
     /// When the current state began.
     pub since: u64,
+    /// Distinguish transitions that the tray sees in the same clock second.
+    transition: u64,
     /// When any hook last reported for this session.
     pub updated: u64,
     /// When the prompt that started the current turn was submitted.
@@ -87,10 +89,13 @@ impl Session {
         self.since.saturating_sub(self.turn_started)
     }
 
-    /// Identifies one stretch in a state, so "seen" and "announced" apply to
-    /// this finish rather than every future one.
-    fn episode(&self) -> (String, u64) {
-        (self.id.clone(), self.since)
+    /// Agents can use the same raw session ID. Keep click targets distinct.
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.agent.slug(), self.id)
+    }
+
+    fn episode(&self) -> Episode {
+        (self.key(), self.state, self.since, self.transition)
     }
 
     fn wants_you(&self) -> bool {
@@ -188,6 +193,7 @@ pub fn fold(prev: Option<Session>, input: &HookInput, agent: Agent, now: u64) ->
         if state != s.state {
             s.state = state;
             s.since = now;
+            s.transition = s.transition.wrapping_add(1);
         }
         if state != State::NeedsYou {
             s.message.clear();
@@ -264,16 +270,23 @@ pub fn ingest(stdin: &str, agent: Agent, now: u64) -> Result<(), String> {
             .unwrap_or_default();
     }
     let dir = dir().ok_or("no config directory in environment")?;
-    let name = file_name(&input.session_id).ok_or("hook input has no session_id")?;
-    let path = dir.join(name);
+    ingest_in(&dir, &input, agent, now)
+}
 
-    match fold(read(&path), &input, agent, now) {
-        Change::Remove => match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(format!("could not remove {}: {e}", path.display()))
-            }
-            _ => Ok(()),
-        },
+fn ingest_in(dir: &Path, input: &HookInput, agent: Agent, now: u64) -> Result<(), String> {
+    let name = file_name(&input.session_id).ok_or("hook input has no session_id")?;
+    let path = dir.join(format!("{}.{name}", agent.slug()));
+    let legacy = dir.join(name);
+    // An older hook can recreate the legacy file after migration.
+    let legacy_session = read(&legacy).filter(|s| s.agent == agent && s.id == input.session_id);
+    let remove_legacy = legacy_session.is_some();
+    // Prefer the qualified file on ties, just as the tray does.
+    let prev = legacy_session
+        .into_iter()
+        .chain(read(&path))
+        .max_by_key(|s| s.updated);
+    match fold(prev, input, agent, now) {
+        Change::Remove => remove_session(&path)?,
         Change::Write(mut s) => {
             if !s.terminal_checked {
                 s.terminal_checked = true;
@@ -284,7 +297,7 @@ pub fn ingest(stdin: &str, agent: Agent, now: u64) -> Result<(), String> {
             if let Some(pane) = crate::wezterm::current() {
                 s.pane = Some(pane);
             }
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             let json = serde_json::to_string(&s).map_err(|e| e.to_string())?;
             // A temp name per process: two hooks for one session can overlap
             // (parallel tool calls), and a shared temp file would interleave.
@@ -293,8 +306,21 @@ pub fn ingest(stdin: &str, agent: Agent, now: u64) -> Result<(), String> {
             std::fs::rename(&tmp, &path).map_err(|e| {
                 let _ = std::fs::remove_file(&tmp);
                 format!("could not write {}: {e}", path.display())
-            })
+            })?;
         }
+    }
+    if remove_legacy {
+        remove_session(&legacy)?;
+    }
+    Ok(())
+}
+
+fn remove_session(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("could not remove {}: {e}", path.display()))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -302,17 +328,33 @@ pub fn ingest(stdin: &str, agent: Agent, now: u64) -> Result<(), String> {
 /// longer than `stale_secs` are deleted on the way: their terminal is gone.
 pub fn load_all(now: u64, stale_secs: u64) -> Vec<Session> {
     let Some(dir) = dir() else { return Vec::new() };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    load_in(&dir, now, stale_secs)
+}
+
+fn load_in(dir: &Path, now: u64, stale_secs: u64) -> Vec<Session> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut live = HashMap::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
         match read(&path) {
-            Some(s) if now.saturating_sub(s.updated) <= stale_secs => out.push(s),
+            Some(s) if now.saturating_sub(s.updated) <= stale_secs => {
+                let qualified = path
+                    .file_stem()
+                    .is_some_and(|n| n.to_string_lossy().contains('.'));
+                live.entry(s.key())
+                    .and_modify(|(was_qualified, previous): &mut (bool, Session)| {
+                        if (s.updated, qualified) > (previous.updated, *was_qualified) {
+                            *previous = s.clone();
+                            *was_qualified = qualified;
+                        }
+                    })
+                    .or_insert((qualified, s));
+            }
             Some(_) => {
                 let _ = std::fs::remove_file(&path);
             }
@@ -320,6 +362,7 @@ pub fn load_all(now: u64, stale_secs: u64) -> Vec<Session> {
             None => {}
         }
     }
+    let mut out: Vec<_> = live.into_values().map(|(_, s)| s).collect();
     sort(&mut out);
     out
 }
@@ -385,13 +428,15 @@ pub struct Rules {
     pub quiet_in_claude_desktop: bool,
 }
 
+type Episode = (String, State, u64, u64);
+
 #[derive(Default)]
 pub struct Tracker {
     /// Episodes already announced (or deliberately not), so a rescan never
     /// repeats a toast.
-    announced: HashSet<(String, u64)>,
+    announced: HashSet<Episode>,
     /// Episodes the user has acknowledged; they no longer colour the icon.
-    seen: HashSet<(String, u64)>,
+    seen: HashSet<Episode>,
     primed: bool,
 }
 
@@ -418,7 +463,7 @@ impl Tracker {
                 || (rules.quiet_in_claude_desktop
                     && s.terminal.as_ref().is_some_and(|t| t.notifies_itself()))
         };
-        let live: HashSet<(String, u64)> = sessions.iter().map(Session::episode).collect();
+        let live: HashSet<Episode> = sessions.iter().map(Session::episode).collect();
         self.announced.retain(|k| live.contains(k));
         self.seen.retain(|k| live.contains(k));
 
@@ -434,12 +479,12 @@ impl Tracker {
                 self.announced.insert(key);
                 continue;
             }
-            let name = &names[&s.id];
+            let name = &names[&s.key()];
             match s.state {
                 State::Done => {
                     if rules.notify_done && s.turn_secs() >= rules.min_turn_secs && !quiet(s) {
                         toasts.push(Toast {
-                            session: s.id.clone(),
+                            session: s.key(),
                             title: format!("Your turn in {name}"),
                             body: format!(
                                 "{} finished after {}.",
@@ -458,7 +503,7 @@ impl Tracker {
                     }
                     if rules.notify_needs_you && !quiet(s) {
                         toasts.push(Toast {
-                            session: s.id.clone(),
+                            session: s.key(),
                             title: format!("{name} needs you"),
                             body: if s.message.is_empty() {
                                 format!("{} is waiting on you.", s.agent.name())
@@ -490,6 +535,8 @@ impl Tracker {
 
     pub fn mark_seen(&mut self, s: &Session) {
         if s.wants_you() {
+            // Acknowledgement also cancels a pending permission reminder.
+            self.announced.insert(s.episode());
             self.seen.insert(s.episode());
         }
     }
@@ -533,7 +580,7 @@ pub fn display_names(sessions: &[Session]) -> HashMap<String, String> {
             } else {
                 b
             };
-            (s.id.clone(), name)
+            (s.key(), name)
         })
         .collect()
 }
@@ -673,8 +720,83 @@ mod tests {
         b.id = "2222".into();
         b.agent = Agent::Codex;
         let names = display_names(&[a, b]);
-        assert_eq!(names["1111"], "cota");
-        assert_eq!(names["2222"], "cota (Codex)");
+        assert_eq!(names["claude:1111"], "cota");
+        assert_eq!(names["codex:2222"], "cota (Codex)");
+    }
+
+    #[test]
+    fn same_id_across_agents_has_independent_files_and_click_targets() {
+        let dir = std::env::temp_dir().join(format!(
+            "suavez-session-{}-{}",
+            std::process::id(),
+            crate::util::now_unix()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let a = Session {
+            terminal_checked: true,
+            ..done("abc", 55, 100)
+        };
+        let b = Session {
+            agent: Agent::Codex,
+            ..a.clone()
+        };
+        let names = display_names(&[a.clone(), b.clone()]);
+        assert_eq!(names.len(), 2);
+        let mut tracker = Tracker::default();
+        tracker.update(&[], 0, &RULES, &|_| false);
+        tracker.mark_seen(&a);
+        let toasts = tracker.update(&[a.clone(), b.clone()], 100, &RULES, &|_| false);
+        assert_eq!(toasts.len(), 1);
+        assert_eq!(toasts[0].session, b.key());
+
+        let legacy = dir.join("abc.json");
+        std::fs::write(&legacy, serde_json::to_vec(&a).unwrap()).unwrap();
+        assert_eq!(load_in(&dir, 100, 60), std::slice::from_ref(&a));
+        let codex = dir.join("codex.abc.json");
+        std::fs::write(&codex, serde_json::to_vec(&b).unwrap()).unwrap();
+        ingest_in(&dir, &ev("PermissionRequest"), Agent::Claude, 101).unwrap();
+        assert!(!legacy.exists());
+        let claude = dir.join("claude.abc.json");
+        assert_eq!(read(&claude).unwrap().state, State::NeedsYou);
+        assert_eq!(read(&codex).unwrap(), b);
+        ingest_in(&dir, &ev("SessionEnd"), Agent::Codex, 102).unwrap();
+        assert!(!codex.exists());
+        assert!(claude.exists());
+        std::fs::write(&legacy, serde_json::to_vec(&a).unwrap()).unwrap();
+        assert_eq!(load_in(&dir, 102, 60), [read(&claude).unwrap()]);
+        ingest_in(&dir, &ev("SessionEnd"), Agent::Claude, 103).unwrap();
+        assert!(!claude.exists());
+        assert!(!legacy.exists());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn acknowledgement_does_not_hide_a_second_prompt_in_the_same_second() {
+        let mut t = Tracker::default();
+        t.update(&[], 0, &RULES, &|_| false);
+        let event = |prev, name| write(fold(prev, &ev(name), Agent::Claude, 100));
+        let first = event(None, "PermissionRequest");
+        t.mark_seen(&first);
+        let working = event(Some(first), "PostToolUse");
+        let second = event(Some(working), "PermissionRequest");
+        assert!(!t.is_seen(&second));
+        assert_eq!(t.next_due(std::slice::from_ref(&second), &RULES), Some(108));
+        assert_eq!(t.update(&[second], 108, &RULES, &|_| false).len(), 1);
+    }
+
+    #[test]
+    fn seen_during_grace_cancels_the_pending_reminder() {
+        let mut t = Tracker::default();
+        t.update(&[], 0, &RULES, &|_| false);
+        let s = Session {
+            state: State::NeedsYou,
+            ..done("abc", 55, 100)
+        };
+        let sessions = std::slice::from_ref(&s);
+        t.update(sessions, 101, &RULES, &|_| false);
+        t.mark_seen(&s);
+        assert_eq!(t.next_due(sessions, &RULES), None);
+        assert!(t.update(sessions, 108, &RULES, &|_| false).is_empty());
     }
 
     #[test]
@@ -810,12 +932,12 @@ mod tests {
     #[test]
     fn duplicate_folders_get_told_apart() {
         let names = display_names(&[done("1111x", 1, 9), done("2222y", 1, 9)]);
-        assert_eq!(names["1111x"], "1111x");
+        assert_eq!(names["claude:1111x"], "1111x");
         let mut a = done("1111", 1, 9);
         let mut b = done("2222", 1, 9);
         a.cwd = "/x/cota".into();
         b.cwd = "/y/cota".into();
         let names = display_names(&[a, b]);
-        assert_eq!(names["1111"], "cota #1111");
+        assert_eq!(names["claude:1111"], "cota #1111");
     }
 }

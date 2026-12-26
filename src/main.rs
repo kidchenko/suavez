@@ -33,6 +33,7 @@ mod icon;
 mod log;
 mod notify;
 mod session;
+mod setup;
 mod single_instance;
 mod terminal;
 mod theme;
@@ -154,57 +155,87 @@ fn targets(
 }
 
 fn cli(cmd: &str, arg: Option<&str>) -> i32 {
-    let run =
-        |only_available: bool, act: fn(&hooks::Integration) -> Result<(), String>, done: &str| {
-            let list = match targets(arg, only_available) {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("suavez: {e}");
-                    return 2;
+    let run = |which: Option<&str>,
+               only_available: bool,
+               act: &mut dyn FnMut(&hooks::Integration) -> Result<(), String>,
+               done: &str| {
+        let list = match targets(which, only_available) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("suavez: {e}");
+                return 2;
+            }
+        };
+        let mut code = 0;
+        for i in list {
+            match act(i) {
+                Ok(()) => {
+                    let path = i
+                        .settings_path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    println!("{done} {}  ({path})", i.label());
                 }
-            };
-            let mut code = 0;
-            for i in list {
-                match act(i) {
-                    Ok(()) => {
-                        let path = i
-                            .settings_path()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_default();
-                        println!("{done} {}  ({path})", i.label());
-                    }
-                    Err(e) => {
-                        eprintln!("suavez: {}: {e}", i.label());
-                        code = 1;
-                    }
+                Err(e) => {
+                    eprintln!("suavez: {}: {e}", i.label());
+                    code = 1;
                 }
             }
-            code
-        };
+        }
+        code
+    };
     match cmd {
         "install" => {
-            let code = run(true, hooks::Integration::install, "Connected to");
+            let code = run(arg, true, &mut hooks::Integration::install, "Connected to");
             if code == 0 {
                 println!("Takes effect in new sessions.");
             }
             code
         }
-        // What a package manager runs, and it runs it on upgrades as well as
-        // uninstalls. The hooks come out, since the binary may be about to go,
-        // but Sua Vez also forgets having connected, so the next copy to launch
-        // connects again by itself instead of taking this as your choice.
+        // A package manager can remove the binary during an upgrade. Remember
+        // only active connections before removing their hooks.
         "uninstall" if arg == Some("--package") => {
-            let code = cli("uninstall", None);
             let mut cfg = config::Config::load();
-            cfg.offered.clear();
-            cfg.hooks_offered = false;
-            if let Err(e) = cfg.save() {
-                eprintln!("suavez: could not save the config: {e}");
-                return 1;
+            for i in hooks::installed() {
+                if !cfg.restore.contains(&i.agent) {
+                    cfg.restore.push(i.agent);
+                }
+            }
+            if !cfg.restore.is_empty() {
+                if let Err(e) = cfg.save() {
+                    eprintln!("suavez: could not save the config: {e}");
+                    return 1;
+                }
+            }
+            run(
+                None,
+                false,
+                &mut hooks::Integration::uninstall,
+                "Disconnected from",
+            )
+        }
+        "uninstall" => {
+            let mut cfg = config::Config::load();
+            let before = cfg.restore.len();
+            let code = run(
+                arg,
+                false,
+                &mut |i| {
+                    i.uninstall()?;
+                    // Other integrations may fail independently.
+                    cfg.restored(i.agent);
+                    Ok(())
+                },
+                "Disconnected from",
+            );
+            if cfg.restore.len() != before {
+                if let Err(e) = cfg.save() {
+                    eprintln!("suavez: could not save the config: {e}");
+                    return 1;
+                }
             }
             code
         }
-        "uninstall" => run(false, hooks::Integration::uninstall, "Disconnected from"),
         "status" => {
             status();
             0
@@ -253,7 +284,7 @@ fn status() {
         };
         println!(
             "  {:<32} {:<10} {:>8}  {}",
-            names[&s.id],
+            names[&s.key()],
             state,
             util::ago(now.saturating_sub(s.since)),
             s.message

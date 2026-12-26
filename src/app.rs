@@ -14,7 +14,7 @@ use crate::log::{lerror, linfo, lwarn};
 use crate::session::{self, Overall, Rules, Session, State, Tracker};
 use crate::single_instance::Msg;
 use crate::util::{ago, now_unix, running_from_temporary_place, span};
-use crate::{autostart, hooks, notify, terminal, theme, wezterm};
+use crate::{autostart, hooks, notify, setup, terminal, theme, wezterm};
 
 use std::time::{Duration, Instant, SystemTime};
 use tao::event_loop::EventLoopProxy;
@@ -31,6 +31,7 @@ const ID_NOTIFY_DONE: &str = "notify-done";
 const ID_NOTIFY_NEEDS: &str = "notify-needs";
 const ID_QUIET_FOCUSED: &str = "quiet-focused";
 const ID_QUIET_DESKTOP: &str = "quiet-desktop";
+const ID_AUTO_CONNECT: &str = "auto-connect";
 const ID_CONNECT: &str = "connect:";
 const ID_FORGET: &str = "forget";
 const ID_EDIT: &str = "edit-config";
@@ -71,6 +72,7 @@ pub struct App {
     tracker: Tracker,
     /// Agents whose hooks are in place, as of the last look.
     connected: Vec<Agent>,
+    detected: Vec<Agent>,
 
     // What is on screen, so a scan only repaints what changed.
     face: Face,
@@ -81,6 +83,15 @@ pub struct App {
     /// The config file's mtime as of our last read or write: anything newer is
     /// a hand edit.
     cfg_mtime: Option<SystemTime>,
+    next_poll: Instant,
+}
+
+fn poll_deadline(next: Instant, now: Instant, menu_stale: bool) -> Instant {
+    if menu_stale {
+        next.min(now + MENU_RETRY)
+    } else {
+        next
+    }
 }
 
 impl App {
@@ -108,10 +119,12 @@ impl App {
             sessions: Vec::new(),
             tracker: Tracker::default(),
             connected: Vec::new(),
+            detected: Vec::new(),
             face: Face::Idle,
             menu_sig: String::new(),
             menu_stale: false,
             cfg_mtime: Config::modified(),
+            next_poll: Instant::now() + TICK,
         };
         if running_from_temporary_place() {
             lwarn!("running from a disk image or translocated; not touching any hooks");
@@ -121,7 +134,8 @@ impl App {
                 Some("Drag it into Applications and open it from there."),
             );
         } else {
-            app.connect_new_agents();
+            app.refresh_connections();
+            app.setup_integrations();
             for i in hooks::installed() {
                 match i.repoint() {
                     Ok(true) => linfo!("{} hooks brought up to date", i.agent.slug()),
@@ -135,27 +149,67 @@ impl App {
         Ok(app)
     }
 
-    /// Connect to each agent the first time it turns up installed: it is the
-    /// one thing the app is for, and asking first would be a dialog nobody
-    /// says no to. Once per agent, so unticking "Connect to …" sticks. Runs on
-    /// the tick as well, so an agent installed later is picked up without a
-    /// restart.
-    fn connect_new_agents(&mut self) {
+    fn detect_agents() -> Vec<Agent> {
+        hooks::INTEGRATIONS
+            .iter()
+            .filter(|i| i.available())
+            .map(|i| i.agent)
+            .collect()
+    }
+
+    fn setup_integrations(&mut self) {
+        self.detected = Self::detect_agents();
+        if self.cfg.needs_setup(&self.connected) {
+            let choice = match setup::choose(&self.detected) {
+                Ok(choice) => choice,
+                Err(e) => {
+                    lerror!("could not open setup: {e}");
+                    notify::show(
+                        "Could not open setup",
+                        "Choose agents in Settings → Integrations.",
+                        None,
+                    );
+                    setup::Selection::default()
+                }
+            };
+            self.cfg.finish_setup(&self.detected, choice.auto_connect);
+            self.save();
+            self.connect_agents(&choice.agents);
+        } else {
+            // Existing users keep their hooks. Never opt them into new agents.
+            if self.cfg.auto_connect.is_none() {
+                self.cfg.finish_setup(&self.detected, false);
+                self.save();
+            }
+            self.connect_new_agents(true);
+        }
+    }
+
+    fn connect_new_agents(&mut self, startup: bool) {
         if running_from_temporary_place() {
             return;
         }
-        for i in &hooks::INTEGRATIONS {
-            if self.cfg.offered.contains(&i.agent) || !i.available() {
-                continue;
-            }
-            self.cfg.offered.push(i.agent);
+        if !startup {
+            self.detected = Self::detect_agents();
+        }
+        let before = self.cfg.offered.len();
+        let connect = self.cfg.discover(&self.detected, startup);
+        self.connect_agents(&connect);
+        if self.cfg.offered.len() != before || !connect.is_empty() {
             self.save();
-            if i.is_installed() {
+        }
+    }
+
+    fn connect_agents(&mut self, agents: &[Agent]) {
+        for &agent in agents {
+            let Some(i) = hooks::get(agent) else { continue };
+            if i.is_installed() && !self.cfg.restore.contains(&agent) {
                 continue;
             }
             match i.install() {
                 Ok(()) => {
-                    linfo!("connected to {} on first sight", i.agent.slug());
+                    self.cfg.restored(agent);
+                    linfo!("connected to {}", i.agent.slug());
                     notify::show(
                         &format!("Sua Vez is connected to {}", i.label()),
                         &format!(
@@ -170,10 +224,12 @@ impl App {
                     notify::show(
                         &format!("Sua Vez could not connect to {}", i.label()),
                         &e,
-                        Some("Try \"Connect to\" in the menu."),
+                        Some("Try again in Settings → Integrations."),
                     );
                 }
             }
+        }
+        if !agents.is_empty() {
             self.refresh_connections();
         }
     }
@@ -222,6 +278,12 @@ impl App {
                 self.cfg.quiet_in_claude_desktop = !self.cfg.quiet_in_claude_desktop;
                 self.save();
             }
+            ID_AUTO_CONNECT => {
+                let enable = self.cfg.auto_connect != Some(true);
+                self.detected = Self::detect_agents();
+                self.cfg.finish_setup(&self.detected, enable);
+                self.save();
+            }
             ID_FORGET => {
                 linfo!("forgetting all sessions");
                 session::remove_all();
@@ -254,7 +316,7 @@ impl App {
     /// Take you to a session: mark it seen, bring its terminal forward, and
     /// in WezTerm switch to its own tab. From a menu row or a notification.
     fn open(&mut self, sid: &str) {
-        let Some(s) = self.sessions.iter().find(|s| s.id == sid) else {
+        let Some(s) = self.sessions.iter().find(|s| s.key() == sid) else {
             return;
         };
         self.tracker.mark_seen(s);
@@ -274,8 +336,13 @@ impl App {
     }
 
     pub fn tick(&mut self) {
-        self.reload_if_edited();
-        self.connect_new_agents();
+        if Instant::now() >= self.next_poll {
+            self.next_poll = Instant::now() + TICK;
+            self.reload_if_edited();
+            self.connect_new_agents(false);
+            // The CLI and external settings editors can change hooks independently.
+            self.refresh_connections();
+        }
         let dark = theme::taskbar_is_dark();
         if dark != self.dark_taskbar {
             self.dark_taskbar = dark;
@@ -290,7 +357,8 @@ impl App {
     /// first.
     pub fn next_wake(&self) -> Instant {
         // Soon after the menu closes, so it never opens with old news.
-        let tick = Instant::now() + if self.menu_stale { MENU_RETRY } else { TICK };
+        // Incoming hook events must not keep postponing the periodic poll.
+        let tick = poll_deadline(self.next_poll, Instant::now(), self.menu_stale);
         match self.tracker.next_due(&self.sessions, &self.rules()) {
             Some(due) => {
                 let wait = due.saturating_sub(now_unix());
@@ -313,17 +381,11 @@ impl App {
 
     fn scan(&mut self) {
         let now = now_unix();
-        let before: Vec<(String, State)> = self
-            .sessions
-            .iter()
-            .map(|s| (s.id.clone(), s.state))
-            .collect();
+        let before: Vec<(String, State)> =
+            self.sessions.iter().map(|s| (s.key(), s.state)).collect();
         self.sessions = session::load_all(now, self.cfg.stale_hours * 3600);
-        let after: Vec<(String, State)> = self
-            .sessions
-            .iter()
-            .map(|s| (s.id.clone(), s.state))
-            .collect();
+        let after: Vec<(String, State)> =
+            self.sessions.iter().map(|s| (s.key(), s.state)).collect();
         if before != after {
             linfo!("sessions: {after:?}");
         }
@@ -368,6 +430,7 @@ impl App {
 
     fn toggle_connection(&mut self, agent: Agent) {
         let Some(i) = hooks::get(agent) else { return };
+        // Honor the displayed checkbox even if the CLI just changed the file.
         let was = self.connected.contains(&agent);
         if !was && running_from_temporary_place() {
             notify::show(
@@ -381,6 +444,11 @@ impl App {
         self.refresh_connections();
         match result {
             Ok(()) => {
+                self.cfg.restored(agent);
+                if !self.cfg.offered.contains(&agent) {
+                    self.cfg.offered.push(agent);
+                }
+                self.save();
                 linfo!(
                     "{} hooks {}",
                     agent.slug(),
@@ -419,7 +487,7 @@ impl App {
             .sessions
             .iter()
             .filter(|s| matches!(s.state, State::NeedsYou | State::Done))
-            .map(|s| names[&s.id].as_str())
+            .map(|s| names[&s.key()].as_str())
             .collect();
         if waiting.is_empty() {
             notify::show("Sua Vez", &self.header(), None);
@@ -516,7 +584,7 @@ impl App {
         self.sessions
             .iter()
             .map(|s| {
-                let name = menu_text(&names[&s.id]);
+                let name = menu_text(&names[&s.key()]);
                 let elapsed = now.saturating_sub(s.since);
                 let when = ago(elapsed);
                 let seen = self.tracker.is_seen(s);
@@ -532,7 +600,7 @@ impl App {
                     State::NeedsYou => (
                         format!(
                             "{} \u{00b7} {when}",
-                            menu_text(&blocked_line(&names[&s.id], &s.message))
+                            menu_text(&blocked_line(&names[&s.key()], &s.message))
                         ),
                         !seen,
                     ),
@@ -550,7 +618,7 @@ impl App {
                 // Any row whose terminal is known can bring it forward.
                 let clickable = clickable || s.terminal.is_some();
                 (
-                    format!("{ID_SESSION}{}", s.id),
+                    format!("{ID_SESSION}{}", s.key()),
                     label,
                     clickable,
                     glyph,
@@ -570,8 +638,10 @@ impl App {
         let rows = self.rows();
         let autostart_on = autostart::is_enabled();
         let sig = format!(
-            "{header}|{rows:?}|{:?}{}{}{}{}{autostart_on}{}",
+            "{header}|{rows:?}|{:?}|{:?}|{:?}|{}{}{}{}{autostart_on}{}",
             self.connected,
+            self.detected,
+            self.cfg.auto_connect,
             self.cfg.notify_done,
             self.cfg.notify_needs_you,
             self.cfg.quiet_when_focused,
@@ -654,21 +724,32 @@ impl App {
             None,
         ));
         let _ = settings.append(&PredefinedMenuItem::separator());
-        // One toggle per agent that is installed, or that is connected even
-        // though its folder has gone (so the hooks can still be taken out).
+        let integrations = Submenu::new("Integrations", true);
         for i in &hooks::INTEGRATIONS {
             let on = self.connected.contains(&i.agent);
-            if !on && !i.available() {
-                continue;
-            }
-            let _ = settings.append(&CheckMenuItem::with_id(
+            let available = on || self.detected.contains(&i.agent);
+            let label = if available {
+                i.label()
+            } else {
+                format!("{} (not detected)", i.label())
+            };
+            let _ = integrations.append(&CheckMenuItem::with_id(
                 format!("{ID_CONNECT}{}", i.agent.slug()),
-                format!("Connect to {}", i.label()),
-                true,
+                label,
+                available,
                 on,
                 None,
             ));
         }
+        let _ = integrations.append(&PredefinedMenuItem::separator());
+        let _ = integrations.append(&CheckMenuItem::with_id(
+            ID_AUTO_CONNECT,
+            setup::AUTO_LABEL,
+            !running_from_temporary_place(),
+            self.cfg.auto_connect == Some(true),
+            None,
+        ));
+        let _ = settings.append(&integrations);
         let _ = settings.append(&PredefinedMenuItem::separator());
         let _ = settings.append(&CheckMenuItem::with_id(
             ID_AUTOSTART,
@@ -827,6 +908,17 @@ fn forward_menu_events(proxy: &EventLoopProxy<UserEvent>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_hook_events_do_not_postpone_the_settings_poll() {
+        let now = Instant::now();
+        let deadline = now + TICK;
+        for seconds in 0..15 {
+            let wake = now + Duration::from_secs(seconds);
+            assert_eq!(poll_deadline(deadline, wake, false), deadline);
+            assert!(poll_deadline(deadline, wake, true) <= deadline);
+        }
+    }
 
     #[test]
     fn permission_messages_read_naturally() {

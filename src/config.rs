@@ -35,10 +35,13 @@ pub struct Config {
     /// From before Sua Vez knew other agents: true meant Claude Code had been
     /// offered. Read for that, folded into `offered`.
     pub hooks_offered: bool,
-    /// Agents Sua Vez has connected to by itself once already. It does so the
-    /// first time it finds each one installed, and never again, so
-    /// disconnecting one from the menu sticks.
+    /// Every agent already considered, including unchecked and skipped ones.
     pub offered: Vec<Agent>,
+    /// None until the first decision. Some(false) includes an explicit Skip.
+    pub auto_connect: Option<bool>,
+    /// Connections removed temporarily by a package manager during an upgrade.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub restore: Vec<Agent>,
 }
 
 impl Default for Config {
@@ -53,6 +56,8 @@ impl Default for Config {
             stale_hours: 8,
             hooks_offered: false,
             offered: Vec::new(),
+            auto_connect: None,
+            restore: Vec::new(),
         }
     }
 }
@@ -122,6 +127,50 @@ impl Config {
         std::fs::rename(&tmp, &path)
     }
 
+    pub fn needs_setup(&self, connected: &[Agent]) -> bool {
+        self.auto_connect.is_none()
+            && self.offered.is_empty()
+            && connected.is_empty()
+            && self.restore.is_empty()
+    }
+
+    /// Remember skipped agents too. Switching on automatic connection later
+    /// applies only to agents detected from then on.
+    pub fn finish_setup(&mut self, detected: &[Agent], auto_connect: bool) {
+        self.auto_connect = Some(auto_connect);
+        for agent in detected {
+            if !self.offered.contains(agent) {
+                self.offered.push(*agent);
+            }
+        }
+    }
+
+    pub fn discover(&mut self, detected: &[Agent], startup: bool) -> Vec<Agent> {
+        let mut connect = Vec::new();
+        for &agent in detected {
+            let new = !self.offered.contains(&agent);
+            if new {
+                self.offered.push(agent);
+            }
+            // A running tray may see the package manager's config write. Only
+            // the next launch may restore hooks for the replacement binary.
+            let should_connect = if self.restore.contains(&agent) {
+                startup
+            } else {
+                new && self.auto_connect == Some(true)
+            };
+            if should_connect {
+                connect.push(agent);
+            }
+        }
+        connect
+    }
+
+    /// Only retire a pending restore once the settings write has succeeded.
+    pub fn restored(&mut self, agent: Agent) {
+        self.restore.retain(|a| *a != agent);
+    }
+
     pub fn sanitised(mut self) -> Self {
         self.min_turn_seconds = self.min_turn_seconds.min(3600);
         self.grace_seconds = self.grace_seconds.min(600);
@@ -151,6 +200,60 @@ mod tests {
         assert_eq!(c.offered, vec![Agent::Claude]);
         let c = Config::parse(r#"{"offered": ["codex"]}"#).unwrap();
         assert_eq!(c.offered, vec![Agent::Codex]);
+    }
+
+    #[test]
+    fn skip_survives_a_restart_even_without_agents() {
+        let mut cfg = Config::default();
+        assert!(cfg.needs_setup(&[]));
+        cfg.finish_setup(&[], false);
+        let mut loaded = Config::parse(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(!loaded.needs_setup(&[]));
+        assert!(loaded.discover(&[Agent::Codex], false).is_empty());
+    }
+
+    #[test]
+    fn automatic_connection_only_picks_up_future_agents_once() {
+        use Agent::*;
+        let mut cfg = Config::default();
+        cfg.finish_setup(&[Claude], false);
+        assert!(cfg.discover(&[Claude, Codex], false).is_empty());
+        cfg.auto_connect = Some(true);
+        let all = [Claude, Codex, Gemini];
+        assert_eq!(cfg.discover(&all, false), [Gemini]);
+        assert!(cfg.discover(&all, false).is_empty());
+    }
+
+    #[test]
+    fn running_discovery_defers_even_new_pending_restores() {
+        let mut cfg = Config {
+            auto_connect: Some(true),
+            restore: vec![Agent::Codex],
+            ..Config::default()
+        };
+        let detected = [Agent::Codex, Agent::Gemini];
+        assert_eq!(cfg.discover(&detected, false), [Agent::Gemini]);
+        assert_eq!(cfg.discover(&detected, true), [Agent::Codex]);
+    }
+
+    #[test]
+    fn upgrade_restores_only_previously_connected_agents() {
+        use Agent::*;
+        let mut cfg = Config::parse(r#"{"offered":["claude","codex"]}"#).unwrap();
+        assert!(!cfg.needs_setup(&[]));
+        assert!(!Config::default().needs_setup(&[Codex]));
+        cfg.restore = vec![Codex];
+        let mut cfg = Config::parse(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(cfg.discover(&[Claude], false).is_empty());
+        assert!(cfg.discover(&[Claude, Codex], false).is_empty());
+        assert_eq!(cfg.discover(&[Claude, Codex], true), [Codex]);
+        // An unsuccessful write must survive a save and another launch.
+        let mut cfg = Config::parse(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(cfg.discover(&[Claude, Codex], true), [Codex]);
+        cfg.restored(Codex);
+        assert!(cfg.discover(&[Claude, Codex], true).is_empty());
+        assert!(cfg.restore.is_empty());
+        assert!(cfg.discover(&[Claude, Codex], false).is_empty());
     }
 
     #[test]

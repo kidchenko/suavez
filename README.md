@@ -70,7 +70,7 @@ Everything you set once lives under **Settings ▸**:
 | **Notify when an agent needs you** | A notification when an agent is blocked on you. |
 | **Quiet while its terminal is in front** | No notification while you're already in the session's terminal (in WezTerm, its pane). On by default. |
 | **Quiet for Claude Desktop sessions** | No notification for Claude Code sessions inside Claude Desktop, which sends its own. The bubble still turns. On by default. |
-| **Connect to …** | One per installed agent. Adds or removes Sua Vez's hooks in that agent's settings. |
+| **Integrations ▸** | Check or uncheck an agent to add or remove its hooks. You can also ask Sua Vez to connect newly detected agents automatically. |
 | **Run at login** | Per-user, no admin. |
 | **Forget all sessions** | For a session stuck on "working" after a terminal crashed. Live sessions come back with their next event. |
 | **Edit config file…** | Opens `config.json`. [See below.](#configuration) |
@@ -148,10 +148,20 @@ Launch Sua Vez once after installing. Installing through Homebrew, winget or
 Chocolatey doesn't start it, so until you do (or until you next sign in, if
 it's set to run at login) nothing is connected.
 
-Sua Vez connects to each agent by itself the first time it finds it installed,
-and tells you when it does. An agent you install later is picked up within 15
-seconds, without a restart. If you disconnect one from the menu, it stays
-disconnected.
+On first launch, **Connect your coding agents** shows the agents Sua Vez
+found. Uncheck any you want to leave alone, then choose **Connect selected**.
+**Skip** leaves every agent alone. You can change your choices at any time
+in the tray under **Settings → Integrations**.
+
+**Automatically connect newly detected agents** starts off. When you turn
+it on, Sua Vez connects agents it first detects from then on, usually within
+15 seconds. Agents you skipped or disconnected stay off. Existing connections
+carry over when the old hooks are still installed.
+
+On your first Homebrew upgrade from 0.0.3 or earlier, the old version removes
+its hooks without saving your choices. Open Sua Vez and choose **Connect
+selected** to reconnect. Detected agents start checked. If you close setup,
+hooks stay off until you connect agents in **Settings → Integrations**.
 
 | Agent | Where the hooks go |
 |---|---|
@@ -163,23 +173,30 @@ disconnected.
 Agents read hooks when a session starts, so sessions that are already open
 need a restart before they show up.
 
-To do it from a terminal instead:
+**Codex users on both macOS and Windows** may need to approve the hooks
+again after upgrading. Even adding the **Sua Vez** label can invalidate
+approval when the command stays the same. In a new Codex session, open
+`/hooks`, review the Sua Vez entries and approve the ones you trust.
+Codex skips hooks that still need approval.
+
+To connect or disconnect from a terminal:
 
 ```
 suavez install            # connect every installed agent
 suavez install codex      # or just one: claude, codex or gemini
+suavez uninstall codex    # disconnect just Codex
 suavez uninstall          # disconnect from all of them
 suavez status             # connections, and what every session is doing
 ```
 
 Uninstalling through the Windows installer, winget, Chocolatey or Homebrew
 removes the hooks from every agent too. If you delete a portable copy or drag
-the app to the Trash, run `suavez uninstall` first, or untick each **Connect
-to …**.
+the app to the Trash, run `suavez uninstall` first, or uncheck the agents under
+**Settings → Integrations**.
 
 Package managers run `suavez uninstall --package` instead, because Homebrew
 runs it on upgrades too. It takes the hooks out the same way, but the next copy
-of Sua Vez to start connects again by itself. So after `brew upgrade`, open
+of Sua Vez restores only the agents that were connected. After `brew upgrade`, open
 Sua Vez once (or sign in again, with **Run at login** on).
 
 ## How it works
@@ -233,6 +250,7 @@ location.
   "quietWhenFocused": true,
   "quietInClaudeDesktop": true,
   "staleHours": 8,
+  "autoConnect": false,
   "offered": ["claude", "codex"]
 }
 ```
@@ -244,7 +262,8 @@ location.
 | `quietWhenFocused` | Skip notifications while the session's terminal is in front. |
 | `quietInClaudeDesktop` | Skip notifications for sessions inside Claude Desktop, which notifies for them itself. |
 | `staleHours` | Sessions quiet for this long are dropped. |
-| `offered` | Agents Sua Vez has already connected to by itself, so disconnecting one stays disconnected. |
+| `autoConnect` | Connect agents the first time they are detected. Off by default. |
+| `offered` | Agents already detected, including any you skipped or disconnected. |
 
 Changes made by hand are picked up within 15 seconds. The log, `suavez.log`,
 is in the same folder.
