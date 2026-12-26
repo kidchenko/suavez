@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Choose which agents to connect on first launch. The first Homebrew upgrade
+  from 0.0.3 or earlier opens setup with detected agents checked. Choose
+  **Connect selected** to reconnect. Future upgrades remember your connections.
+- Codex now labels hooks **Sua Vez**. On macOS and Windows, review them in
+  `/hooks` and approve them again if prompted, even if only the label changed.
+
 - **Check for updates…**, above Quit, opens Sua Vez's web page with your
   version, and the page tells you whether a newer one is out. The app itself
   still never goes online.

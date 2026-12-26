@@ -26,6 +26,7 @@ png        = "0.18"
 # Windows
 # ---------------------------------------------------------------------------
 [target.'cfg(windows)'.dependencies]
+base64 = "0.22"
 tauri-winrt-notification = "0.8"
 
 [target.'cfg(windows)'.dependencies.windows]

@@ -51,6 +51,8 @@ pub struct Session {
     pub state: State,
     /// When the current state began.
     pub since: u64,
+    /// Distinguish transitions that the tray sees in the same clock second.
+    transition: u64,
     /// When any hook last reported for this session.
     pub updated: u64,
     /// When the prompt that started the current turn was submitted.
@@ -92,8 +94,8 @@ impl Session {
         format!("{}:{}", self.agent.slug(), self.id)
     }
 
-    fn episode(&self) -> (String, State, u64) {
-        (self.key(), self.state, self.since)
+    fn episode(&self) -> Episode {
+        (self.key(), self.state, self.since, self.transition)
     }
 
     fn wants_you(&self) -> bool {
@@ -191,6 +193,7 @@ pub fn fold(prev: Option<Session>, input: &HookInput, agent: Agent, now: u64) ->
         if state != s.state {
             s.state = state;
             s.since = now;
+            s.transition = s.transition.wrapping_add(1);
         }
         if state != State::NeedsYou {
             s.message.clear();
@@ -274,22 +277,16 @@ fn ingest_in(dir: &Path, input: &HookInput, agent: Agent, now: u64) -> Result<()
     let name = file_name(&input.session_id).ok_or("hook input has no session_id")?;
     let path = dir.join(format!("{}.{name}", agent.slug()));
     let legacy = dir.join(name);
-    // Only claim a pre-upgrade file when both its owner and raw ID match.
-    if !path.exists() && read(&legacy).is_some_and(|s| s.agent == agent && s.id == input.session_id)
-    {
-        if let Err(e) = std::fs::rename(&legacy, &path) {
-            if !path.exists() {
-                return Err(format!("could not migrate {}: {e}", legacy.display()));
-            }
-        }
-    }
-    match fold(read(&path), input, agent, now) {
-        Change::Remove => match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(format!("could not remove {}: {e}", path.display()))
-            }
-            _ => Ok(()),
-        },
+    // An older hook can recreate the legacy file after migration.
+    let legacy_session = read(&legacy).filter(|s| s.agent == agent && s.id == input.session_id);
+    let remove_legacy = legacy_session.is_some();
+    // Prefer the qualified file on ties, just as the tray does.
+    let prev = legacy_session
+        .into_iter()
+        .chain(read(&path))
+        .max_by_key(|s| s.updated);
+    match fold(prev, input, agent, now) {
+        Change::Remove => remove_session(&path)?,
         Change::Write(mut s) => {
             if !s.terminal_checked {
                 s.terminal_checked = true;
@@ -309,8 +306,21 @@ fn ingest_in(dir: &Path, input: &HookInput, agent: Agent, now: u64) -> Result<()
             std::fs::rename(&tmp, &path).map_err(|e| {
                 let _ = std::fs::remove_file(&tmp);
                 format!("could not write {}: {e}", path.display())
-            })
+            })?;
         }
+    }
+    if remove_legacy {
+        remove_session(&legacy)?;
+    }
+    Ok(())
+}
+
+fn remove_session(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("could not remove {}: {e}", path.display()))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -318,17 +328,33 @@ fn ingest_in(dir: &Path, input: &HookInput, agent: Agent, now: u64) -> Result<()
 /// longer than `stale_secs` are deleted on the way: their terminal is gone.
 pub fn load_all(now: u64, stale_secs: u64) -> Vec<Session> {
     let Some(dir) = dir() else { return Vec::new() };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    load_in(&dir, now, stale_secs)
+}
+
+fn load_in(dir: &Path, now: u64, stale_secs: u64) -> Vec<Session> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut live = HashMap::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
         match read(&path) {
-            Some(s) if now.saturating_sub(s.updated) <= stale_secs => out.push(s),
+            Some(s) if now.saturating_sub(s.updated) <= stale_secs => {
+                let qualified = path
+                    .file_stem()
+                    .is_some_and(|n| n.to_string_lossy().contains('.'));
+                live.entry(s.key())
+                    .and_modify(|(was_qualified, previous): &mut (bool, Session)| {
+                        if (s.updated, qualified) > (previous.updated, *was_qualified) {
+                            *previous = s.clone();
+                            *was_qualified = qualified;
+                        }
+                    })
+                    .or_insert((qualified, s));
+            }
             Some(_) => {
                 let _ = std::fs::remove_file(&path);
             }
@@ -336,6 +362,7 @@ pub fn load_all(now: u64, stale_secs: u64) -> Vec<Session> {
             None => {}
         }
     }
+    let mut out: Vec<_> = live.into_values().map(|(_, s)| s).collect();
     sort(&mut out);
     out
 }
@@ -401,13 +428,15 @@ pub struct Rules {
     pub quiet_in_claude_desktop: bool,
 }
 
+type Episode = (String, State, u64, u64);
+
 #[derive(Default)]
 pub struct Tracker {
     /// Episodes already announced (or deliberately not), so a rescan never
     /// repeats a toast.
-    announced: HashSet<(String, State, u64)>,
+    announced: HashSet<Episode>,
     /// Episodes the user has acknowledged; they no longer colour the icon.
-    seen: HashSet<(String, State, u64)>,
+    seen: HashSet<Episode>,
     primed: bool,
 }
 
@@ -434,7 +463,7 @@ impl Tracker {
                 || (rules.quiet_in_claude_desktop
                     && s.terminal.as_ref().is_some_and(|t| t.notifies_itself()))
         };
-        let live: HashSet<(String, State, u64)> = sessions.iter().map(Session::episode).collect();
+        let live: HashSet<Episode> = sessions.iter().map(Session::episode).collect();
         self.announced.retain(|k| live.contains(k));
         self.seen.retain(|k| live.contains(k));
 
@@ -722,6 +751,7 @@ mod tests {
 
         let legacy = dir.join("abc.json");
         std::fs::write(&legacy, serde_json::to_vec(&a).unwrap()).unwrap();
+        assert_eq!(load_in(&dir, 100, 60), std::slice::from_ref(&a));
         let codex = dir.join("codex.abc.json");
         std::fs::write(&codex, serde_json::to_vec(&b).unwrap()).unwrap();
         ingest_in(&dir, &ev("PermissionRequest"), Agent::Claude, 101).unwrap();
@@ -732,8 +762,26 @@ mod tests {
         ingest_in(&dir, &ev("SessionEnd"), Agent::Codex, 102).unwrap();
         assert!(!codex.exists());
         assert!(claude.exists());
-        std::fs::remove_file(claude).unwrap();
+        std::fs::write(&legacy, serde_json::to_vec(&a).unwrap()).unwrap();
+        assert_eq!(load_in(&dir, 102, 60), [read(&claude).unwrap()]);
+        ingest_in(&dir, &ev("SessionEnd"), Agent::Claude, 103).unwrap();
+        assert!(!claude.exists());
+        assert!(!legacy.exists());
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn acknowledgement_does_not_hide_a_second_prompt_in_the_same_second() {
+        let mut t = Tracker::default();
+        t.update(&[], 0, &RULES, &|_| false);
+        let event = |prev, name| write(fold(prev, &ev(name), Agent::Claude, 100));
+        let first = event(None, "PermissionRequest");
+        t.mark_seen(&first);
+        let working = event(Some(first), "PostToolUse");
+        let second = event(Some(working), "PermissionRequest");
+        assert!(!t.is_seen(&second));
+        assert_eq!(t.next_due(std::slice::from_ref(&second), &RULES), Some(108));
+        assert_eq!(t.update(&[second], 108, &RULES, &|_| false).len(), 1);
     }
 
     #[test]

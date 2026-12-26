@@ -157,7 +157,7 @@ fn targets(
 fn cli(cmd: &str, arg: Option<&str>) -> i32 {
     let run = |which: Option<&str>,
                only_available: bool,
-               act: fn(&hooks::Integration) -> Result<(), String>,
+               act: &mut dyn FnMut(&hooks::Integration) -> Result<(), String>,
                done: &str| {
         let list = match targets(which, only_available) {
             Ok(l) => l,
@@ -186,7 +186,7 @@ fn cli(cmd: &str, arg: Option<&str>) -> i32 {
     };
     match cmd {
         "install" => {
-            let code = run(arg, true, hooks::Integration::install, "Connected to");
+            let code = run(arg, true, &mut hooks::Integration::install, "Connected to");
             if code == 0 {
                 println!("Takes effect in new sessions.");
             }
@@ -210,28 +210,28 @@ fn cli(cmd: &str, arg: Option<&str>) -> i32 {
             run(
                 None,
                 false,
-                hooks::Integration::uninstall,
+                &mut hooks::Integration::uninstall,
                 "Disconnected from",
             )
         }
         "uninstall" => {
+            let mut cfg = config::Config::load();
+            let before = cfg.restore.len();
             let code = run(
                 arg,
                 false,
-                hooks::Integration::uninstall,
+                &mut |i| {
+                    i.uninstall()?;
+                    // Other integrations may fail independently.
+                    cfg.restored(i.agent);
+                    Ok(())
+                },
                 "Disconnected from",
             );
-            if code == 0 {
-                // An explicit disconnect also cancels a pending upgrade restore.
-                let mut cfg = config::Config::load();
-                let before = cfg.restore.len();
-                cfg.restore
-                    .retain(|agent| arg.is_some() && Some(*agent) != arg.and_then(Agent::parse));
-                if cfg.restore.len() != before {
-                    if let Err(e) = cfg.save() {
-                        eprintln!("suavez: could not save the config: {e}");
-                        return 1;
-                    }
+            if cfg.restore.len() != before {
+                if let Err(e) = cfg.save() {
+                    eprintln!("suavez: could not save the config: {e}");
+                    return 1;
                 }
             }
             code

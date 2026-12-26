@@ -17,6 +17,8 @@
 //! starts, so a change reaches new sessions, not ones already open.
 
 use crate::agent::Agent;
+#[cfg(windows)]
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 
@@ -151,10 +153,14 @@ impl Integration {
 
     fn command_for(&self, exe: &str) -> String {
         match self.agent {
-            // PowerShell needs the call operator for a quoted executable path.
-            // Keep the path literal, even if it contains a dollar sign or quote.
+            // Codex can use either PowerShell or cmd.exe. Pass a single
+            // UTF-16LE script argument so neither shell expands the path.
             #[cfg(windows)]
-            Agent::Codex => format!("& '{}' hook --agent codex", exe.replace('\'', "''")),
+            Agent::Codex => {
+                let script = format!("& '{}' hook --agent codex", exe.replace('\'', "''"));
+                let bytes: Vec<_> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                format!("{POWERSHELL}{}", STANDARD.encode(bytes))
+            }
             Agent::Claude => format!("\"{exe}\" hook"),
             other => format!("\"{exe}\" hook --agent {}", other.slug()),
         }
@@ -250,6 +256,24 @@ pub fn installed() -> Vec<&'static Integration> {
     INTEGRATIONS.iter().filter(|i| i.is_installed()).collect()
 }
 
+#[cfg(windows)]
+const POWERSHELL: &str = "powershell.exe -NoProfile -NonInteractive -EncodedCommand ";
+
+#[cfg(windows)]
+fn decode_codex(encoded: &str) -> Option<String> {
+    let bytes = STANDARD.decode(encoded).ok()?;
+    let mut pairs = bytes.chunks_exact(2);
+    let units: Vec<_> = pairs
+        .by_ref()
+        .map(|p| u16::from_le_bytes([p[0], p[1]]))
+        .collect();
+    if !pairs.remainder().is_empty() {
+        return None;
+    }
+    let script = String::from_utf16(&units).ok()?;
+    (script.starts_with("& '") && script.ends_with("' hook --agent codex")).then_some(script)
+}
+
 /// Match only the executable and arguments we write. A project or parent
 /// directory named "suavez" does not make a different program our hook.
 fn is_ours(hook: &Value) -> bool {
@@ -259,6 +283,14 @@ fn is_ours(hook: &Value) -> bool {
     let Some(command) = hook["command"].as_str() else {
         return false;
     };
+    #[cfg(windows)]
+    if let Some(encoded) = command.strip_prefix(POWERSHELL) {
+        return decode_codex(encoded).as_deref().is_some_and(owns_command);
+    }
+    owns_command(command)
+}
+
+fn owns_command(command: &str) -> bool {
     let Some(exe) = [" hook", " hook --agent codex", " hook --agent gemini"]
         .iter()
         .find_map(|suffix| command.trim().strip_suffix(suffix))
@@ -299,8 +331,21 @@ fn is_ours(hook: &Value) -> bool {
             return true;
         }
     }
-    // A user may have renamed this copy.
-    std::env::current_exe().is_ok_and(|p| p.to_string_lossy().replace('\\', "/") == path)
+    std::env::current_exe().is_ok_and(|p| matches_copy(&path, &p))
+}
+
+fn matches_copy(stored: &str, current: &std::path::Path) -> bool {
+    // A generic renamed binary only owns hooks at its exact path.
+    let Some(name) = current.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let stored = stored.replace('\\', "/");
+    current.to_string_lossy().replace('\\', "/") == stored
+        || (name.to_ascii_lowercase().contains("suavez")
+            && stored
+                .rsplit('/')
+                .next()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name)))
 }
 
 /// Even a single surviving event is enough to repair a partial installation.
@@ -515,10 +560,22 @@ mod tests {
     #[test]
     fn codex_invokes_quoted_paths_in_powershell() {
         let codex = get(Agent::Codex).unwrap();
+        let cmd = codex.command_for("C:/Joe's Apps/$tools/suavez.exe");
+        assert!(is_ours(&json!({"type":"command", "command":cmd})));
         assert_eq!(
-            codex.command_for("C:/Joe's Apps/$tools/suavez.exe"),
+            decode_codex(cmd.strip_prefix(POWERSHELL).unwrap()).unwrap(),
             "& 'C:/Joe''s Apps/$tools/suavez.exe' hook --agent codex"
         );
+    }
+
+    #[test]
+    fn moved_copies_must_have_a_matching_suavez_name() {
+        let current = std::path::Path::new("/new/my-suavez.exe");
+        assert!(matches_copy("/old/my-suavez.exe", current));
+        assert!(!matches_copy("/old/other-suavez.exe", current));
+        let generic = std::path::Path::new("/new/tool.exe");
+        assert!(matches_copy("/new/tool.exe", generic));
+        assert!(!matches_copy("/old/tool.exe", generic));
     }
 
     #[test]

@@ -154,9 +154,12 @@ impl Config {
             }
             // A running tray may see the package manager's config write. Only
             // the next launch may restore hooks for the replacement binary.
-            if (startup && self.restore.contains(&agent))
-                || (new && self.auto_connect == Some(true))
-            {
+            let should_connect = if self.restore.contains(&agent) {
+                startup
+            } else {
+                new && self.auto_connect == Some(true)
+            };
+            if should_connect {
                 connect.push(agent);
             }
         }
@@ -219,6 +222,18 @@ mod tests {
         let all = [Claude, Codex, Gemini];
         assert_eq!(cfg.discover(&all, false), [Gemini]);
         assert!(cfg.discover(&all, false).is_empty());
+    }
+
+    #[test]
+    fn running_discovery_defers_even_new_pending_restores() {
+        let mut cfg = Config {
+            auto_connect: Some(true),
+            restore: vec![Agent::Codex],
+            ..Config::default()
+        };
+        let detected = [Agent::Codex, Agent::Gemini];
+        assert_eq!(cfg.discover(&detected, false), [Agent::Gemini]);
+        assert_eq!(cfg.discover(&detected, true), [Agent::Codex]);
     }
 
     #[test]

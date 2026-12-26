@@ -155,8 +155,13 @@ in the tray under **Settings → Integrations**.
 
 **Automatically connect newly detected agents** starts off. When you turn
 it on, Sua Vez connects agents it first detects from then on, usually within
-15 seconds. Agents you skipped or disconnected stay off. If you already
-use Sua Vez, your current connections carry over without a setup prompt.
+15 seconds. Agents you skipped or disconnected stay off. Existing connections
+carry over when the old hooks are still installed.
+
+On your first Homebrew upgrade from 0.0.3 or earlier, the old version removes
+its hooks without saving your choices. Open Sua Vez and choose **Connect
+selected** to reconnect. Detected agents start checked. If you close setup,
+hooks stay off until you connect agents in **Settings → Integrations**.
 
 | Agent | Where the hooks go |
 |---|---|
@@ -168,7 +173,13 @@ use Sua Vez, your current connections carry over without a setup prompt.
 Agents read hooks when a session starts, so sessions that are already open
 need a restart before they show up.
 
-To do it from a terminal instead:
+**Codex users on both macOS and Windows** may need to approve the hooks
+again after upgrading. Even adding the **Sua Vez** label can invalidate
+approval when the command stays the same. In a new Codex session, open
+`/hooks`, review the Sua Vez entries and approve the ones you trust.
+Codex skips hooks that still need approval.
+
+To connect or disconnect from a terminal:
 
 ```
 suavez install            # connect every installed agent
